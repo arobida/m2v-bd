@@ -147,11 +147,48 @@ test "scores round like serde_json" {
     assert serde_f64(std.bytes.of_str("0e999999999999"), p)? == 0.0
 }
 
+fn precompiled(charsmap: str) -> str { "{\"type\":\"Precompiled\",\"precompiled_charsmap\":\"$charsmap\"}" }
+
+/// A charsmap with q -> a and é -> cd.
+fn small_charsmap() -> str {
+    // A unit is offset << 10 | has_leaf << 8 | label; a leaf holds the replacement's offset.
+    let trie: Vec<u32> = Vec.filled(180, 0)
+    trie[0] = 0x70 << 10
+    trie[0x70 ^ 'q'] = (3 << 10) | 0x100 | 'q'
+    trie[2] = 0
+    trie[0x70 ^ 0xC3] = (0x19 << 10) | 0xC3
+    trie[3] = (7 << 10) | 0x100 | 0xA9
+    trie[4] = 2
+    let blob = std.bytes.Bytes.new()
+    blob.push_u32_le(720)
+    for unit in trie { blob.push_u32_le(unit) }
+    blob.push_str("a\0cd\0")
+    std.enc.base64_str(blob, .Standard)
+}
+
+test "precompiled charsmap, double spaces and nested sequences" {
+    let twice = r#"{"type":"Replace","pattern":{"Regex":" {2,}"},"content":"!"}"#
+    let map = precompiled(small_charsmap())
+    let nested = "{\"type\":\"Sequence\",\"normalizers\":[{\"type\":\"Sequence\",\"normalizers\":[$map,$twice]},$STEPS]}"
+    let t = Tokenizer.from_json(unigram_json(nested, META, PIECES))?
+    check_ids(t, "qb", .None, [5, 3])
+    // A match on the first character replaces the whole short grapheme, mark included.
+    // From 6 bytes on, graphemes go character by character and keep their marks.
+    let m = Charsmap.parse(small_charsmap())?
+    assert m.apply(str_chars("q\u{301}\u{301}b")) == str_chars("ab")
+    assert m.apply(str_chars("q\u{301}\u{301}\u{301}b")) == str_chars("a\u{301}\u{301}\u{301}b")
+    check_ids(t, "é", .None, [1, 10])
+    check_ids(t, "a   b a", .None, [5, 6, 1, 3, 5])
+}
+
 test "unigram refuses what it cannot reproduce" {
-    let bert = r#"{"type":"Precompiled","precompiled_charsmap":""}"#
-    assert refusal(unigram_json(bert, META, PIECES)) == "unsupported tokenizer: normalizer `Precompiled`"
+    assert refusal(unigram_json(r#"{"type":"NFC"}"#, META, PIECES)) == "unsupported tokenizer: normalizer `NFC`"
+    let short = "malformed tokenizer.json: precompiled_charsmap is truncated"
+    assert refusal(unigram_json(precompiled(""), META, PIECES)) == short
+    assert refusal(unigram_json(precompiled("CAAAAAAA"), META, PIECES)) == short
+    assert refusal(unigram_json(precompiled("*"), META, PIECES)) == "malformed tokenizer.json: precompiled_charsmap is not base64 or not UTF-8"
     let regex = r#"{"type":"Replace","pattern":{"Regex":"a+"},"content":"b"}"#
-    assert refusal(unigram_json(regex, META, PIECES)) == "unsupported tokenizer: Replace regex other than \\s+"
+    assert refusal(unigram_json(regex, META, PIECES)) == "unsupported tokenizer: Replace regex `a+`"
     let split = r#"{"type":"Metaspace","replacement":"▁","prepend_scheme":"always","split":true}"#
     assert refusal(unigram_json(STEPS, split, PIECES)) == "unsupported tokenizer: Metaspace split"
     assert refusal(unigram_json(STEPS, META, r#""unk_id":null,"vocab":[["a",0]]"#)) == "unsupported tokenizer: missing `unk_id`"

@@ -17,8 +17,11 @@ struct Unigram {
 enum Step {
     Bert(BertFlags),
     Replace { from: Vec<u32>, to: Vec<u32> },
-    /// `Replace` with the regex `\s+`, the only regex accepted.
+    /// `Replace` with the regex `\s+`.
     Spaces { to: Vec<u32> },
+    /// `Replace` with the regex ` {2,}`. No other regex is accepted.
+    DoubleSpaces { to: Vec<u32> },
+    Precompiled(Charsmap),
     Strip { left: bool, right: bool },
 }
 
@@ -132,6 +135,87 @@ fn byte_piece_ids(pieces: VocabTable) -> Vec<Option<u32>> {
     Vec.from_fn(256) { b => table_get(pieces, "<0x${std.text.fmt_hex_u64_upper(b, 2)}>") }
 }
 
+/// SentencePiece's `precompiled_charsmap`: a Darts double-array trie from byte
+/// strings to offsets of NUL-terminated replacements in `normalized`.
+struct Charsmap {
+    trie: Vec<u32>
+    normalized: str
+}
+
+fn Charsmap.parse(encoded: str) -> Charsmap fails { BadTokenizer } {
+    try {
+        let blob = std.enc.base64_decode_vec(encoded, .Standard)?
+        if blob.len() < 4 { fail malformed("precompiled_charsmap is truncated") }
+        let units = std.bytes.load_u32_le(blob, 0).to_u64() / 4
+        if units > (blob.len() - 4) / 4 { fail malformed("precompiled_charsmap is truncated") }
+        Charsmap {
+            trie: Vec.from_fn(units) { i => std.bytes.load_u32_le(blob, 4 + i * 4) },
+            normalized: std.text.from_utf8_slice(blob[4 + units * 4..blob.len()])?,
+        }
+    } catch {
+        BadTokenizer { message } => fail BadTokenizer { message },
+        std.Malformed { .. } => fail malformed("precompiled_charsmap is not base64 or not UTF-8"),
+    }
+}
+
+fn trie_offset(unit: u32) -> u64 { ((unit >> 10) << ((unit & 0x200) >> 6)).to_u64() }
+
+/// The replacement for the shortest key that starts `chunk`, as in the reference.
+/// Links that leave a corrupt map, where the reference panics, count as no match.
+fn Charsmap.lookup(m: Charsmap, chunk: str) -> Option<str> {
+    if m.trie.is_empty() { return .None }
+    let node = trie_offset(m.trie[0])
+    for i in 0..chunk.len() {
+        let byte = chunk.byte(i)
+        node = node ^ byte.to_u64()
+        if byte == 0 || node >= m.trie.len() { return .None }
+        let unit = m.trie[node]
+        if unit & 0x800000FF != byte.to_u32() { return .None }
+        node = node ^ trie_offset(unit)
+        if unit & 0x100 != 0 {
+            if node >= m.trie.len() { return .None }
+            let from = (m.trie[node] & 0x7FFFFFFF).to_u64()
+            if from > m.normalized.len() || !m.normalized.is_char_boundary(from) { return .None }
+            let to = m.normalized.find_from("\0", from) ?? m.normalized.len()
+            return .Some(m.normalized[from..to].clone())
+        }
+    }
+    .None
+}
+
+/// Replaces short graphemes whole where the map knows them, else character by character.
+fn Charsmap.apply(m: Charsmap, chars: [u32]) -> Vec<u32> {
+    let text = ""
+    for c in chars { text.push_scalar(c) }
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.text.next_grapheme(text, at)
+        let whole: Option<str> = if end - at < 6 { m.lookup(text[at..end]) } else { .None }
+        if whole is .Some(to) {
+            out.push(to)
+            at = end
+            continue
+        }
+        while at < end {
+            let next = at + std.text.scalar_len(text.byte(at))
+            if m.lookup(text[at..next]) is .Some(to) { out.push(to) } else { out.push(text[at..next]) }
+            at = next
+        }
+    }
+    str_chars(out)
+}
+
+/// Appends the steps of `norm`, flattening nested sequences.
+fn push_steps(norm: std.json.Cursor, mut steps: Vec<Step>) fails { std.json.Bad, BadTokenizer } {
+    if json_required(norm, "type")?.as_str()? != "Sequence" {
+        steps.push(unigram_step(norm)?)
+        return
+    }
+    let items = json_required(norm, "normalizers")?
+    while items.next_elem()? is .Some(item) { push_steps(item, mut steps)? }
+}
+
 /// One normalizer step; anything not reproduced exactly is refused.
 fn unigram_step(norm: std.json.Cursor) -> Step fails { std.json.Bad, BadTokenizer } {
     let kind = json_required(norm, "type")?.as_str()?
@@ -141,6 +225,9 @@ fn unigram_step(norm: std.json.Cursor) -> Step fails { std.json.Bad, BadTokenize
             left: json_required(norm, "strip_left")?.as_bool()?,
             right: json_required(norm, "strip_right")?.as_bool()?,
         }
+    }
+    if kind == "Precompiled" {
+        return .Precompiled(Charsmap.parse(json_required(norm, "precompiled_charsmap")?.as_str()?)?)
     }
     if kind != "Replace" { fail unsupported("normalizer `$kind`") }
     let pattern = json_required(norm, "pattern")?
@@ -155,8 +242,10 @@ fn unigram_step(norm: std.json.Cursor) -> Step fails { std.json.Bad, BadTokenize
         return .Replace { from, to }
     }
     let .Some(regex) = json_opt(pattern, "Regex")? else { fail unsupported("Replace pattern") }
-    if regex.as_str()? != r"\s+" { fail unsupported("Replace regex other than \\s+") }
-    .Spaces { to }
+    let source = regex.as_str()?
+    if source == r"\s+" { return .Spaces { to } }
+    if source == " {2,}" { return .DoubleSpaces { to } }
+    fail unsupported("Replace regex `$source`")
 }
 
 /// The vocab, the unk id and the rest of a Unigram model.
@@ -164,12 +253,7 @@ fn parse_unigram(root: std.json.Cursor, model: std.json.Cursor) -> (VocabTable, 
     let norm = json_required(root, "normalizer")?
     let metaspace = metaspace_replacement(json_required(root, "pre_tokenizer")?)?
     let steps: Vec<Step> = []
-    if json_required(norm, "type")?.as_str()? == "Sequence" {
-        let items = json_required(norm, "normalizers")?
-        while items.next_elem()? is .Some(item) { steps.push(unigram_step(item)?) }
-    } else {
-        steps.push(unigram_step(norm)?)
-    }
+    push_steps(norm, mut steps)?
     let berts: u64 = 0
     for s in steps { if s is .Bert(_) { berts += 1 } }
     if berts > 1 { fail unsupported("more than one BertNormalizer") }
@@ -235,6 +319,12 @@ fn apply_step(step: Step, chars: [u32]) -> Vec<u32> {
             if from.len() <= chars.len() - k && std.slice.eq(chars[k..k + from.len()], from) { from.len() } else { 0 }
         },
         .Spaces { to } => replace_all(chars, to) { k => space_run(chars, k) },
+        .DoubleSpaces { to } => replace_all(chars, to) { k =>
+            let end = k
+            while end < chars.len() && chars[end] == ' ' { end += 1 }
+            if end - k >= 2 { end - k } else { 0 }
+        },
+        .Precompiled(map) => map.apply(chars),
         .Strip { left, right } => {
             let start = if left { space_run(chars, 0) } else { 0 }
             let end = chars.len()
