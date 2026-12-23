@@ -12,7 +12,7 @@ blood build
 
 - Hub downloads need `curl` and are cached in `~/.cache/m2v-bd` (or `$XDG_CACHE_HOME/m2v-bd`). No token is sent, so download private models yourself and pass the folder.
 - Supported tokenizers: WordPiece with BERT normalization, Unigram, and BPE. Unigram and BPE work with Metaspace, ByteLevel, WhitespaceSplit and Split pre-tokenizers, and with SentencePiece `Precompiled` normalizers. Added tokens work with all their flags. Anything else is refused with an error.
-- Not ported: sparse models, the Rust and Python library APIs, int8 quantization of a loaded model, and multithreaded encoding.
+- Not ported: sparse models, the Rust and Python library APIs, and int8 quantization of a loaded model.
 
 `unicode_tables.blood` is generated: `cargo run --release --manifest-path tools/ucd-gen/Cargo.toml > unicode_tables.blood`.
 

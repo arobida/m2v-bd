@@ -71,6 +71,7 @@ priv fn model_load(move tokenizer: Tokenizer, move model: Vec<u8>, config: Model
     let found = file.find("embeddings")
     if found is .None { found = file.find("0") }
     if found is .None { found = file.find("embedding.weight") }
+    if found is .None && file.find("embeddings.indptr") is .Some(_) { fail model_error("sparse models are not supported") }
     let .Some(tensor) = found else { fail model_error("embeddings tensor not found") }
     if tensor.shape.len() != 2 { fail model_error("embedding tensor is not 2-D") }
     let rows = tensor.shape[0]

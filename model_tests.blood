@@ -128,6 +128,7 @@ test "mapping i32 and i64, short mapping falls back to the token id" {
 
 test "validation failures" {
     md_bad([md_f32("other", "[1]", [1.0])], "{}", "embeddings tensor not found")
+    md_bad([md_t("embeddings.indptr", "I64", "[1]", 8, [0])], "{}", "sparse models are not supported")
     md_bad([md_f32("embeddings", "[8]", [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])], "{}", "not 2-D")
     md_bad([md_f32("embeddings", "[4,0]", [])], "{}", "greater than 0")
     md_bad([md_t("embeddings", "F64", "[4,1]", 8, [0, 0, 0, 0])], "{}", "unsupported tensor dtype")
