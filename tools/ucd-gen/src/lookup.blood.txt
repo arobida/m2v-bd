@@ -23,17 +23,27 @@ pub fn ucd_combining_class(c: u32) -> u32 {
 pub fn ucd_is_nonspacing_mark(c: u32) -> bool { c >= 0x300 && ucd_in(MARK_LO, MARK_HI, c) }
 
 /// General category Other (Cc, Cf, Cs, Co) as unicode_categories defines it.
-pub fn ucd_is_other(c: u32) -> bool { ucd_in(OTHER_LO, OTHER_HI, c) }
+pub fn ucd_is_other(c: u32) -> bool {
+    if c < 0x80 { return c < 0x20 || c == 0x7F }
+    ucd_in(OTHER_LO, OTHER_HI, c)
+}
 
 pub fn ucd_is_punctuation(c: u32) -> bool { ucd_in(PUNCT_LO, PUNCT_HI, c) }
 
 /// The regex class `\w`.
 pub fn ucd_is_word(c: u32) -> bool { ucd_in(WORD_LO, WORD_HI, c) }
 
-pub fn ucd_is_whitespace(c: u32) -> bool { ucd_in(SPACE_LO, SPACE_HI, c) }
+pub fn ucd_is_whitespace(c: u32) -> bool {
+    if c < 0x80 { return c == 0x20 || (c >= 0x9 && c <= 0xD) }
+    ucd_in(SPACE_LO, SPACE_HI, c)
+}
 
 /// Appends the full lowercase mapping of `c`.
 pub fn ucd_push_lowercase(mut out: Vec<u32>, c: u32) {
+    if c < 0x80 {
+        out.push(if c >= 0x41 && c <= 0x5A { c + 0x20 } else { c })
+        return
+    }
     if c == 0x130 {
         out.push('i')
         out.push(0x307)

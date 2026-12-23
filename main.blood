@@ -71,6 +71,27 @@ priv fn push_debug(mut out: str, row: Vec<f32>, pad: str) {
     out.push("$pad]")
 }
 
+/// `rows` as `std.json.encode` writes them; that formats every number twice, to size its buffer first.
+pub fn json_text(rows: Vec<Vec<f32>>, single: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    if !single { out.push_byte('[') }
+    // No f32 takes more than 24 bytes.
+    let text: [u8; 24] = [0; 24]
+    for r in 0..rows.len() {
+        if r > 0 { out.push_byte(',') }
+        out.push_byte('[')
+        for i in 0..rows[r].len() {
+            if i > 0 { out.push_byte(',') }
+            let n: u64 = 0
+            std.json.put_f32(mut text, mut n, rows[r][i])
+            out.push_bytes(text[0..n])
+        }
+        out.push_byte(']')
+    }
+    if !single { out.push_byte(']') }
+    std.bytes.Bytes.into_vec(move out)
+}
+
 pub fn debug_text(rows: Vec<Vec<f32>>, single: bool) -> str {
     let out: str = ""
     if single {
@@ -99,7 +120,7 @@ priv fn run_encode(input: str, model: str, output: Option<str>, single: bool) ne
     )?
     let rows = [m.encode(text) for text in texts]
     if output is .Some(path) {
-        std.sys.write_text(path, if single { std.json.encode(rows[0]) } else { std.json.encode(rows) })?
+        std.sys.Fs.write(path, json_text(rows, single))?
     } else {
         std.sys.Stdio.write_out(debug_text(rows, single))?
     }

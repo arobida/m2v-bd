@@ -380,3 +380,16 @@ test "model fields in any order, repeated, null or followed by junk" {
     let absent = shape.replace("[\"a b\"]", "null")
     assert refusal(std.bytes.of_str(absent)) == "unsupported tokenizer: missing `merges`"
 }
+
+test "ASCII shortcuts agree with the generated tables" {
+    for c in 0..0x80 {
+        let c = c.to_u32()
+        assert ucd_is_other(c) == ucd_in(OTHER_LO, OTHER_HI, c)
+        assert ucd_is_whitespace(c) == ucd_in(SPACE_LO, SPACE_HI, c)
+        assert !ucd_is_punctuation(c) || is_punct(c)
+        let lower: Vec<u32> = []
+        ucd_push_lowercase(mut lower, c)
+        let n = ucd_upper(LOWER_FROM, c)
+        assert lower == [if n > 0 && LOWER_FROM[n - 1] == c { LOWER_TO[n - 1] } else { c }]
+    }
+}

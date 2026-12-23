@@ -19,6 +19,8 @@ struct VocabTable {
     entries: Vec<VocabEntry>
     /// `key_prefix` of each entry, so most lookups never touch the keys.
     prefixes: Vec<u64>
+    /// For each byte, and 256, the first entry whose first byte is at least that.
+    starts: Vec<u64>
 }
 
 /// A duplicated key keeps its last value.
@@ -28,7 +30,16 @@ fn table_new(move entries: Vec<VocabEntry>) -> VocabTable {
     entries.sort_by { a, b => std.text.cmp(a.key, b.key) }
     entries.dedup_by { a, b => a.key == b.key }
     let prefixes = [key_prefix(e.key) for e in entries]
-    VocabTable { entries, prefixes }
+    let starts: Vec<u64> = Vec.filled(257, entries.len())
+    let next: u64 = 0
+    for i in 0..entries.len() {
+        if entries[i].key.is_empty() { continue }
+        while next <= entries[i].key.byte(0).to_u64() {
+            starts[next] = i
+            next += 1
+        }
+    }
+    VocabTable { entries, prefixes, starts }
 }
 
 /// The first 8 bytes, zero-padded, as a number that sorts like the bytes.
@@ -43,6 +54,10 @@ fn table_get(t: VocabTable, key: [u8]) -> Option<u32> {
     let prefix = key_prefix(key)
     let lo: u64 = 0
     let hi = t.prefixes.len()
+    if !key.is_empty() {
+        lo = t.starts[key[0].to_u64()]
+        hi = t.starts[key[0].to_u64() + 1]
+    }
     while lo < hi {
         let mid = lo + (hi - lo) / 2
         let at = t.prefixes[mid]
@@ -413,6 +428,7 @@ fn is_chinese_char(c: u32) -> bool {
 
 /// Appends the pending `(combining class, character)` marks to `out` in class order.
 fn flush_marks(mut out: Vec<u32>, mut marks: Vec<(u32, u32)>) {
+    if marks.is_empty() { return }
     marks.sort_by_key { m => m.0 }
     for m in marks { out.push(m.1) }
     marks.clear()
@@ -487,13 +503,18 @@ fn normalize(bert: BertFlags, chars: [u32]) -> Vec<u32> {
 
 fn is_punct(c: u32) -> bool {
     (c >= 33 && c <= 47) || (c >= 58 && c <= 64) || (c >= 91 && c <= 96) || (c >= 123 && c <= 126)
-        || ucd_is_punctuation(c)
+        || (c >= 0x80 && ucd_is_punctuation(c))
 }
 
 /// Greedy longest-match-first; a word that cannot be fully split is a single unk.
 fn word_to_ids(t: Tokenizer, w: WordPiece, word: str, chars: u64, mut out: Vec<u32>) {
     if chars > w.max_word_chars {
         out.push(t.unk_id)
+        return
+    }
+    // Most words are one piece, and nothing matches longer than the whole word.
+    if table_get(t.vocab, word) is .Some(id) {
+        out.push(id)
         return
     }
     let mark = out.len()
