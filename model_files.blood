@@ -1,0 +1,205 @@
+namespace m2v_bd
+
+/// Paths of the three files that make up a model.
+pub struct ModelFiles {
+    pub tokenizer: str
+    pub model: str
+    pub config: str
+}
+
+pub struct ModelError {
+    pub message: str
+}
+
+/// Resolves a local model folder, or downloads a Hugging Face Hub repo into the cache.
+pub fn resolve_model_files(repo_or_path: str) -> ModelFiles needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { ModelError } {
+    try {
+        if present(repo_or_path) { resolve_local_model_files(repo_or_path)? } else { download_model_files(repo_or_path)? }
+    } catch {
+        std.sys.IoError { path, kind } => fail ModelError { message: "$path: ${kind.message()}" },
+        e => fail e
+    }
+}
+
+// Follows symlinks, like Rust's `Path::exists`.
+priv fn present(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn match_local_layout(config_base: str, model_base: str, config_file: str) -> Option<ModelFiles> needs { std.sys.Fs } {
+    let config = std.path.join(config_base, config_file)
+    let tokenizer = std.path.join(model_base, "tokenizer.json")
+    let model = std.path.join(model_base, "model.safetensors")
+    if present(config) && present(tokenizer) && present(model) {
+        .Some(ModelFiles { tokenizer, model, config })
+    } else {
+        .None
+    }
+}
+
+// The folder above `folder`: "" for a bare name, `.None` for a root, as in Rust's `Path::parent`.
+priv fn parent_folder(folder: str) -> Option<str> {
+    let end: u64 = folder.len()
+    while end > 1 && folder.byte(end - 1) == '/' { end -= 1 }
+    if end == 0 || (end == 1 && folder.byte(0) == '/') { return .None }
+    while end > 0 && folder.byte(end - 1) != '/' { end -= 1 }
+    while end > 1 && folder.byte(end - 1) == '/' { end -= 1 }
+    .Some(folder[0..end].clone())
+}
+
+priv fn resolve_local_model_files(folder: str) -> ModelFiles needs { std.sys.Fs } fails { ModelError } {
+    let sub = std.path.join(folder, "0_StaticEmbedding")
+    if match_local_layout(folder, folder, "config.json") is .Some(files) { return files.clone() }
+    if match_local_layout(folder, folder, "config_sentence_transformers.json") is .Some(files) { return files.clone() }
+    if match_local_layout(folder, sub, "config_sentence_transformers.json") is .Some(files) { return files.clone() }
+    if parent_folder(folder) is .Some(parent) {
+        if match_local_layout(parent, folder, "config_sentence_transformers.json") is .Some(files) { return files.clone() }
+    }
+    fail ModelError {
+        message: "no valid model layout found in \"$folder\". Tried: model2vec (config.json), sentence-transformers (config_sentence_transformers.json), and 0_StaticEmbedding subfolder."
+    }
+}
+
+// The ID goes into a URL, a filesystem path and curl's arguments, so only this alphabet passes.
+priv fn valid_repo_id(id: str) -> bool {
+    let parts = id.split("/")
+    if parts.len() > 2 { return false }
+    for part in parts {
+        if part.len() == 0 || part.starts_with("-") || part.starts_with(".") || part.contains("..") { return false }
+        for i in 0..part.len() {
+            let c = part.byte(i)
+            let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.'
+            if !ok { return false }
+        }
+    }
+    true
+}
+
+// One folder per repo. '+' and '~' cannot occur in an ID, and marking capitals with '~' keeps
+// "A/b" and "a/b" apart on case-insensitive filesystems.
+priv fn cache_folder_name(id: str) -> str {
+    let name: str = ""
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if c == '/' {
+            name.push("+")
+        } else if c >= 'A' && c <= 'Z' {
+            name.push("~")
+            let lower: str = std.text.ascii_lower_str(id[i..i + 1].clone())
+            name.push(lower)
+        } else {
+            name.push(id[i..i + 1])
+        }
+    }
+    name
+}
+
+priv fn cache_root() -> str needs { std.sys.Env } fails { ModelError } {
+    if std.sys.Env.var("XDG_CACHE_HOME") is .Some(xdg) && xdg.starts_with("/") {
+        return std.path.join(xdg, "m2v-bd")
+    }
+    if std.sys.Env.var("HOME") is .Some(home) && home.len() > 0 {
+        return std.path.join(home, ".cache/m2v-bd")
+    }
+    fail ModelError { message: "cannot locate a cache directory: set XDG_CACHE_HOME or HOME" }
+}
+
+// The Hub layouts in Rust's order. `fetch` answers whether a repo file is now in `dir`.
+priv fn resolve_hub_model_files(dir: str, fetch: str -> bool fails E) -> Option<ModelFiles> fails E {
+    let layouts = [
+        ("", "config.json"),
+        ("", "config_sentence_transformers.json"),
+        ("0_StaticEmbedding/", "config_sentence_transformers.json"),
+    ]
+    // Rust's fourth (parent folder) layout equals the second when there is no subfolder.
+    for layout in layouts {
+        let config: str = layout.1.clone()
+        let tokenizer = "${layout.0}tokenizer.json"
+        let model = "${layout.0}model.safetensors"
+        if fetch(config)? && fetch(tokenizer)? && fetch(model)? {
+            return .Some(ModelFiles {
+                tokenizer: std.path.join(dir, tokenizer),
+                model: std.path.join(dir, model),
+                config: std.path.join(dir, config),
+            })
+        }
+    }
+    .None
+}
+
+priv fn download_model_files(repo: str) -> ModelFiles needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { ModelError, std.sys.IoError } {
+    if !valid_repo_id(repo) {
+        fail ModelError {
+            message: "'$repo' is neither an existing local path nor a valid Hugging Face repo ID (\"name\" or \"owner/name\")"
+        }
+    }
+    let dir = std.path.join(cache_root()?, cache_folder_name(repo))
+    // A complete cached layout means no request at all, not even for the layouts ahead of it.
+    if resolve_hub_model_files(dir, { file => present(std.path.join(dir, file)) }) is .Some(files) {
+        return files.clone()
+    }
+    let found = resolve_hub_model_files(dir, { file =>
+        present(std.path.join(dir, file)) || download_file(repo, file, std.path.join(dir, file))?
+    })?
+    if found is .Some(files) { return files.clone() }
+    fail ModelError { message: "could not load '$repo' from HuggingFace Hub: no valid model layout found" }
+}
+
+priv fn curl_command(url: str, out: str) -> std.sys.Command {
+    let cmd = std.sys.command("curl")
+    // "-q" must come first: it keeps ~/.curlrc from adding headers or credentials.
+    for a in ["-q", "--silent", "--show-error", "--fail", "--globoff", "--location",
+        "--proto", "=https", "--proto-redir", "=https",
+        "--connect-timeout", "30", "--speed-limit", "1", "--speed-time", "60",
+        "--write-out", "%{http_code}", "--output"] {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.arg(mut cmd, out)
+    std.sys.arg(mut cmd, url)
+    cmd
+}
+
+// Downloads into an exclusive temp file and renames it over `dest` only on success.
+// `false` means the Hub answered 404.
+priv fn download_file(repo: str, file: str, dest: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { ModelError, std.sys.IoError } {
+    if std.path.parent_view_in(std.path.host_flavor(), dest) is .Some(parent) {
+        std.sys.Fs.make_dir_all(parent.clone())?
+    }
+    let staged = std.sys.AtomicFile.create(dest, 420)?
+    let temp = std.sys.AtomicFile.temp_path(staged).to_str_lossy()
+    let status = try { run_curl(repo, file, temp)? } catch {
+        e => {
+            std.sys.AtomicFile.abort(move staged)
+            fail e
+        }
+    }
+    if status {
+        std.sys.AtomicFile.commit(move staged)?
+    } else {
+        std.sys.AtomicFile.abort(move staged)
+    }
+    status
+}
+
+priv fn run_curl(repo: str, file: str, out: str) -> bool needs { std.sys.Process } fails { ModelError } {
+    let cmd = curl_command("https://huggingface.co/$repo/resolve/main/$file", out)
+    let run = try { std.sys.run_bytes(cmd, 65536)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound {
+                fail ModelError { message: "curl was not found on PATH; install curl to download models" }
+            }
+            fail ModelError { message: "could not run curl for '$repo': ${kind.message()}" }
+        }
+    }
+    if run.status is .Code(0) { return true }
+    let code = std.text.from_utf8_lossy(run.stdout)
+    if code == "404" { return false }
+    let detail = std.text.from_utf8_lossy(run.stderr)
+    let hint: str = if code == "401" { " (HTTP 401: the repo does not exist or is private)" } else { "" }
+    fail ModelError { message: "could not download $file from '$repo'$hint: ${detail.trim()}" }
+}

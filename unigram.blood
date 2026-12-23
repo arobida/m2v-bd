@@ -1,0 +1,371 @@
+namespace m2v_bd
+
+// Unigram model, its normalizer steps and Metaspace, matching `tokenizers` 0.21
+// and model2vec-rs `src/fast_unigram.rs`.
+
+/// One normalizer of the sequence. `kind` is STEP_*.
+struct Step {
+    kind: u8
+    from: Vec<u32>
+    to: Vec<u32>
+    left: bool
+    right: bool
+}
+
+const STEP_BERT: u8 = 0
+const STEP_REPLACE: u8 = 1
+/// `Replace` with the regex `\s+`, the only regex accepted.
+const STEP_SPACES: u8 = 2
+const STEP_STRIP: u8 = 3
+
+const NO_ID: u32 = 4294967295
+
+// --- numbers -----------------------------------------------------------------
+
+/// Would `sig * 10 + digit` exceed u64?
+fn digit_overflows(sig: u64, digit: u64) -> bool {
+    sig > 1844674407370955161 || (sig == 1844674407370955161 && digit > 5)
+}
+
+fn pow10_table() -> Vec<f64> fails { std.Malformed } {
+    let out: Vec<f64> = Vec.new()
+    for n in 0..309 { out.push(std.num.parse_f64("1e${n}")?) }
+    out
+}
+
+/// A JSON number rounded as serde_json does without `float_roundtrip`: digits
+/// into a u64 (the rest dropped), then one multiply or divide by a power of ten.
+/// That is not correct rounding, so `parse_f64` on the whole text would differ.
+fn serde_f64(raw: [u8], pow10: [f64]) -> f64 fails { BadTokenizer } {
+    let n = raw.len()
+    let i: u64 = 0
+    let negative = n > 0 && raw[0] == '-'
+    if negative { i = 1 }
+    if i >= n || raw[i] < '0' || raw[i] > '9' { fail malformed("score is not a number") }
+    let sig: u64 = 0
+    let exp: i64 = 0
+    let full = false
+    while i < n && raw[i] >= '0' && raw[i] <= '9' {
+        let d = (raw[i] - '0').to_u64()
+        if full || digit_overflows(sig, d) {
+            full = true
+            exp += 1
+        } else {
+            sig = sig * 10 + d
+        }
+        i += 1
+    }
+    if i < n && raw[i] == '.' {
+        i += 1
+        let dropped = false
+        while i < n && raw[i] >= '0' && raw[i] <= '9' {
+            let d = (raw[i] - '0').to_u64()
+            if dropped || digit_overflows(sig, d) {
+                dropped = true
+            } else {
+                sig = sig * 10 + d
+                exp -= 1
+            }
+            i += 1
+        }
+    }
+    if i < n && (raw[i] == 'e' || raw[i] == 'E') {
+        i += 1
+        let up = true
+        if i < n && (raw[i] == '+' || raw[i] == '-') {
+            up = raw[i] == '+'
+            i += 1
+        }
+        let e: i64 = 0
+        while i < n && raw[i] >= '0' && raw[i] <= '9' {
+            e = e * 10 + (raw[i] - '0').to_i64()
+            if e > 2147483647 {
+                if sig != 0 && up { fail malformed("number out of range") }
+                return if negative { -0.0 } else { 0.0 }
+            }
+            i += 1
+        }
+        if up { exp += e } else { exp -= e }
+    }
+    let f = sig.to_f64()
+    while true {
+        let size = if exp < 0 { 0 - exp } else { exp }
+        if size <= 308 {
+            if exp >= 0 {
+                f = f * pow10[size.to_u64()]
+                if f > 1.7976931348623157e308 { fail malformed("number out of range") }
+            } else {
+                f = f / pow10[size.to_u64()]
+            }
+            break
+        }
+        if f == 0.0 { break }
+        if exp >= 0 { fail malformed("number out of range") }
+        f = f / pow10[308]
+        exp += 308
+    }
+    if negative { -f } else { f }
+}
+
+// --- tokenizer.json ----------------------------------------------------------
+
+/// The `[piece, score]` list: entries (id = position, a repeated piece keeps its
+/// last id), one score per position and the lowest score.
+fn unigram_vocab(model: std.json.Cursor, mut entries: Vec<VocabEntry>, mut scores: Vec<f64>) -> f64 fails { std.json.Bad, BadTokenizer, std.Malformed } {
+    let pow10 = pow10_table()?
+    let list = json_required(model, "vocab")?
+    let lowest: f64 = 0.0
+    while list.next_elem()? is .Some(item) {
+        let pair = item
+        let parts: u64 = 0
+        let key: Vec<u8> = Vec.new()
+        let score: f64 = 0.0
+        while pair.next_elem()? is .Some(part) {
+            if parts == 0 {
+                key = std.bytes.of_str(part.as_str()?)
+            } else if parts == 1 {
+                score = serde_f64(part.raw()?, pow10.view_of())?
+            }
+            parts += 1
+        }
+        if parts != 2 { fail malformed("vocab entry is not [piece, score]") }
+        let seq = entries.len()
+        if seq >= NO_ID.to_u64() { fail unsupported("vocab is too large") }
+        if seq == 0 || score < lowest { lowest = score }
+        scores.push(score)
+        entries.push(VocabEntry { key, id: seq.to_u32(), seq })
+    }
+    lowest
+}
+
+/// Ids of the `<0xXX>` pieces, `NO_ID` where the vocab has none.
+fn byte_piece_ids(pieces: VocabTable) -> Vec<u32> {
+    let digits = std.bytes.of_str("0123456789ABCDEF")
+    let out: Vec<u32> = Vec.new()
+    for b in 0..256 {
+        let name = std.bytes.of_str("<0x")
+        name.push(digits[b / 16])
+        name.push(digits[b % 16])
+        name.push('>')
+        match table_get(pieces, name.view_of()) {
+            Option.Some { value } => { out.push(value) },
+            Option.None => { out.push(NO_ID) },
+        }
+    }
+    out
+}
+
+fn str_chars(s: str) -> Vec<u32> { decode_utf8(std.bytes.of_str(s)) }
+
+/// Appends one normalizer step; anything not reproduced exactly is refused.
+fn unigram_step(norm: std.json.Cursor, mut steps: Vec<Step>) fails { std.json.Bad, BadTokenizer } {
+    let kind = json_required(norm, "type")?.as_str()?
+    let step = Step { kind: STEP_BERT, from: Vec.new(), to: Vec.new(), left: false, right: false }
+    if kind == "Replace" {
+        let pattern = json_required(norm, "pattern")?
+        step.to = str_chars(json_required(norm, "content")?.as_str()?)
+        let fields = pattern
+        let count: u64 = 0
+        while fields.next_field()? is .Some(_) { count += 1 }
+        if count != 1 { fail unsupported("Replace pattern") }
+        if json_opt(pattern, "String")? is .Some(c) {
+            step.kind = STEP_REPLACE
+            step.from = str_chars(c.as_str()?)
+            if step.from.is_empty() { fail unsupported("empty Replace pattern") }
+        } else if json_opt(pattern, "Regex")? is .Some(c) {
+            if c.as_str()? != r"\s+" { fail unsupported("Replace regex other than \\s+") }
+            step.kind = STEP_SPACES
+        } else {
+            fail unsupported("Replace pattern")
+        }
+    } else if kind == "Strip" {
+        step.kind = STEP_STRIP
+        step.left = json_required(norm, "strip_left")?.as_bool()?
+        step.right = json_required(norm, "strip_right")?.as_bool()?
+    } else if kind != "BertNormalizer" {
+        fail unsupported("normalizer `${kind}`")
+    }
+    steps.push(step)
+}
+
+/// The replacement character of the one accepted Metaspace configuration.
+fn metaspace_replacement(pre: std.json.Cursor) -> u32 fails { std.json.Bad, BadTokenizer } {
+    if json_required(pre, "type")?.as_str()? != "Metaspace" { fail unsupported("Unigram pre_tokenizer is not Metaspace") }
+    if json_required(pre, "split")?.as_bool()? { fail unsupported("Metaspace split") }
+    if json_opt(pre, "prepend_scheme")? is .Some(c) {
+        if c.as_str()? != "always" { fail unsupported("Metaspace prepend_scheme other than always") }
+    }
+    if json_opt(pre, "add_prefix_space")? is .Some(c) {
+        if !c.as_bool()? { fail unsupported("Metaspace add_prefix_space false") }
+    }
+    let chars = str_chars(json_required(pre, "replacement")?.as_str()?)
+    if chars.len() != 1 { fail unsupported("Metaspace replacement is not one character") }
+    chars[0]
+}
+
+// --- encoding ----------------------------------------------------------------
+
+fn apply_step(t: Tokenizer, i: u64, chars: [u32]) -> Vec<u32> {
+    let kind = t.steps[i].kind
+    if kind == STEP_BERT { return normalize(t, chars) }
+    let out: Vec<u32> = Vec.new()
+    let n = chars.len()
+    if kind == STEP_STRIP {
+        let start: u64 = 0
+        let end = n
+        if t.steps[i].left {
+            while start < end && ucd_is_whitespace(chars[start]) { start += 1 }
+        }
+        if t.steps[i].right {
+            while end > start && ucd_is_whitespace(chars[end - 1]) { end -= 1 }
+        }
+        for k in start..end { out.push(chars[k]) }
+        return out
+    }
+    let m = t.steps[i].from.len()
+    let k: u64 = 0
+    while k < n {
+        let taken: u64 = 0
+        if kind == STEP_SPACES {
+            while k + taken < n && ucd_is_whitespace(chars[k + taken]) { taken += 1 }
+        } else if m <= n - k {
+            let j: u64 = 0
+            while j < m && chars[k + j] == t.steps[i].from[j] { j += 1 }
+            if j == m { taken = m }
+        }
+        if taken > 0 {
+            for j in 0..t.steps[i].to.len() { out.push(t.steps[i].to[j]) }
+            k += taken
+        } else {
+            out.push(chars[k])
+            k += 1
+        }
+    }
+    out
+}
+
+/// Normalize, apply Metaspace and run the model on a span with no added tokens.
+fn unigram_span(t: Tokenizer, span: [u8], mut out: Vec<u32>) {
+    let chars = decode_utf8(span)
+    for i in 0..t.steps.len() { chars = apply_step(t, i, chars.view_of()) }
+    if chars.is_empty() { return }
+    let text = ""
+    if chars[0] != t.metaspace && chars[0] != ' ' { std.text.push_scalar(mut text, t.metaspace) }
+    for i in 0..chars.len() {
+        let c = chars[i]
+        std.text.push_scalar(mut text, if c == ' ' { t.metaspace } else { c })
+    }
+    viterbi(t, std.bytes.of_str(text), mut out)
+}
+
+@derive(Copy)
+struct BestPath {
+    score: f64
+    /// Byte position the last token starts at.
+    starts_at: u64
+    id: u32
+    set: bool
+}
+
+/// Ties keep the path found first: earlier start, then shorter piece.
+fn relax(mut best: Vec<BestPath>, end: u64, score: f64, starts_at: u64, id: u32) {
+    if !best[end].set || score > best[end].score {
+        best[end] = BestPath { score, starts_at, id, set: true }
+    }
+}
+
+/// First entry in `[lo, hi)`, all sharing `depth` bytes, whose next byte is at
+/// least `min`. A key of exactly `depth` bytes sorts before every `min`.
+fn narrow(pieces: VocabTable, lo: u64, hi: u64, depth: u64, min: u32) -> u64 {
+    let a = lo
+    let b = hi
+    while a < b {
+        let mid = a + (b - a) / 2
+        if pieces.entries[mid].key.len() > depth && pieces.entries[mid].key[depth].to_u32() >= min {
+            b = mid
+        } else {
+            a = mid + 1
+        }
+    }
+    a
+}
+
+fn viterbi(t: Tokenizer, text: [u8], mut out: Vec<u32>) {
+    let size = text.len()
+    let best: Vec<BestPath> = Vec.new()
+    for _ in 0..size + 1 { best.push(BestPath { score: 0.0, starts_at: 0, id: 0, set: false }) }
+    let start: u64 = 0
+    while start < size {
+        let so_far = best[start].score
+        let b = text[start]
+        let width: u64 = if b < 0x80 { 1 } else if b < 0xE0 { 2 } else if b < 0xF0 { 3 } else { 4 }
+        let single = false
+        let lo: u64 = 0
+        let hi = t.first.entries.len()
+        let end = start
+        while end < size {
+            let byte = text[end].to_u32()
+            let depth = end - start
+            lo = narrow(t.first, lo, hi, depth, byte)
+            hi = narrow(t.first, lo, hi, depth, byte + 1)
+            if lo == hi { break }
+            end += 1
+            if t.first.entries[lo].key.len() == end - start {
+                if table_get(t.first, text[start..end]) is .Some(id) {
+                    relax(mut best, end, t.scores[id.to_u64()] + so_far, start, id)
+                    if end - start == width { single = true }
+                }
+            }
+        }
+        if !single { relax(mut best, start + width, t.unk_score + so_far, start, t.unk_id) }
+        start += width
+    }
+
+    // Walk back, fusing consecutive unknown pieces; ids come out reversed.
+    let ids: Vec<u32> = Vec.new()
+    let end = size
+    let run_end: u64 = 0
+    while end > 0 {
+        let begin = best[end].starts_at
+        if best[end].id == t.unk_id {
+            if run_end == 0 { run_end = end }
+        } else {
+            if run_end > 0 {
+                push_unknown_reversed(t, text[end..run_end], mut ids)
+                run_end = 0
+            }
+            ids.push(best[end].id)
+        }
+        end = begin
+    }
+    if run_end > 0 { push_unknown_reversed(t, text[0..run_end], mut ids) }
+    let i = ids.len()
+    while i > 0 {
+        i -= 1
+        out.push(ids[i])
+    }
+}
+
+/// A fused unknown run is a piece if it spells one, else its bytes under byte
+/// fallback, else the unknown id.
+fn push_unknown_reversed(t: Tokenizer, run: [u8], mut ids: Vec<u32>) {
+    if table_get(t.first, run) is .Some(id) {
+        ids.push(id)
+        return
+    }
+    if t.byte_fallback {
+        let all = true
+        for i in 0..run.len() {
+            if t.byte_ids[run[i].to_u64()] == NO_ID { all = false }
+        }
+        if all {
+            let i = run.len()
+            while i > 0 {
+                i -= 1
+                ids.push(t.byte_ids[run[i].to_u64()])
+            }
+            return
+        }
+    }
+    ids.push(t.unk_id)
+}

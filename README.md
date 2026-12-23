@@ -1,0 +1,19 @@
+# m2v-bd
+
+[model2vec-rs](https://github.com/MinishLab/model2vec-rs)'s command-line tool, rewritten in [Blood](https://github.com/anomalyco/blood). It turns text into static embeddings.
+
+```sh
+blood build
+./m2v_bd encode-single "hello world" minishlab/potion-base-2M
+./m2v_bd encode texts.txt ./my-model --output embeddings.json
+```
+
+`encode` takes a text, or a file with one text per line. The model is a local folder or a Hugging Face repo ID.
+
+- Hub downloads need `curl` and are cached in `~/.cache/m2v-bd` (or `$XDG_CACHE_HOME/m2v-bd`). No token is sent, so download private models yourself and pass the folder.
+- Supported tokenizers: WordPiece with BERT normalization, and Unigram with Metaspace. Others, including BPE and `Precompiled` normalizers, are refused with an error.
+- Not ported: sparse models, the Rust and Python library APIs, int8 quantization of a loaded model, and multithreaded encoding.
+
+`unicode_tables.blood` is generated: `cargo run --release --manifest-path tools/ucd-gen/Cargo.toml > unicode_tables.blood`.
+
+See `THIRD_PARTY_LICENSES` for the original project's license.

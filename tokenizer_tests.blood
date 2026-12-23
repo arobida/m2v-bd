@@ -1,0 +1,159 @@
+namespace m2v_bd
+
+fn json_with(normalizer: str, pre: str, added: str, max_chars: str) -> Vec<u8> {
+    let vocab = r###"{"[UNK]":0,"hello":1,"world":2,"##ld":3,"wor":4,"!":5,"[CLS]":6,"e":7,"##e":8,"中":9,"Hello":10,"ab":11,"##c":12,"\u00e9":13}"###
+    let parts: Vec<str> = Vec.new()
+    parts.push(r#"{"added_tokens":"#)
+    parts.push(added.clone())
+    parts.push(r#","normalizer":"#)
+    parts.push(normalizer.clone())
+    parts.push(r#","pre_tokenizer":"#)
+    parts.push(pre.clone())
+    parts.push(r###","model":{"type":"WordPiece","unk_token":"[UNK]","continuing_subword_prefix":"##","max_input_chars_per_word":"###)
+    parts.push(max_chars.clone())
+    parts.push(r#","vocab":"#)
+    parts.push(vocab)
+    parts.push("}}")
+    let s = ""
+    for p in parts { s.push(p) }
+    std.bytes.of_str(s)
+}
+
+const NORM: str = r#"{"type":"BertNormalizer","clean_text":true,"handle_chinese_chars":true,"strip_accents":null,"lowercase":true}"#
+const CASED: str = r#"{"type":"BertNormalizer","clean_text":true,"handle_chinese_chars":true,"strip_accents":null,"lowercase":false}"#
+const PRE: str = r#"{"type":"BertPreTokenizer"}"#
+const ADDED: str = r#"[{"id":99,"content":"[CLS]","single_word":false,"lstrip":false,"rstrip":false,"normalized":false},{"id":1,"content":"[MASK]","single_word":false,"lstrip":false,"rstrip":false,"normalized":false},{"id":2,"content":"[MASK]X","single_word":false,"lstrip":false,"rstrip":false,"normalized":false}]"#
+
+fn check_ids(t: Tokenizer, text: str, max_length: Option<u64>, want: [u32]) {
+    let got = t.tokenize(text, max_length)
+    assert got.len() == want.len()
+    for i in 0..want.len() { assert got[i] == want[i] }
+}
+
+fn refusal(bytes: [u8]) -> str {
+    try {
+        let _ = Tokenizer.from_json(bytes)?
+        "loaded"
+    } catch {
+        BadTokenizer { message } => message.clone(),
+    }
+}
+
+test "normalizes, splits punctuation and matches greedily" {
+    let t = Tokenizer.from_json(json_with(NORM, PRE, "[]", "100"))?
+    check_ids(t, "HELLO,\u{7}\tWórld!", .None, [1, 2, 5])
+    check_ids(t, "e\u{301} é a中b", .None, [7, 7, 9])
+    check_ids(t, "abc abd", .None, [11, 12])
+    check_ids(t, "", .None, [])
+}
+
+test "cased keeps accents and case" {
+    let t = Tokenizer.from_json(json_with(CASED, PRE, "[]", "100"))?
+    check_ids(t, "Hello é hello", .None, [10, 13, 1])
+}
+
+test "added tokens match raw text leftmost-longest and get crate ids" {
+    let t = Tokenizer.from_json(json_with(NORM, PRE, ADDED, "100"))?
+    // [CLS] keeps its vocab id; [MASK] gets the vocab size; [MASK]X one more.
+    check_ids(t, "[CLS]hello[MASK] [MASK]X [mask]", .None, [6, 1, 14, 15])
+    assert t.id_bound() == 16
+}
+
+test "max_length cuts chars, then ids, then drops unk" {
+    let t = Tokenizer.from_json(json_with(NORM, PRE, "[]", "100"))?
+    check_ids(t, "z ! ! !", .Some(2), [5])
+    // median token length is 3 here, so one id allows 3 chars.
+    check_ids(t, "world", .Some(1), [4])
+    check_ids(t, "world", .Some(18446744073709551615), [2])
+}
+
+test "FixedLength chunks words and long words are unk" {
+    let pre = r#"{"type":"Sequence","pretokenizers":[{"type":"BertPreTokenizer"},{"type":"FixedLength","length":2}]}"#
+    let t = Tokenizer.from_json(json_with(NORM, pre, "[]", "100"))?
+    check_ids(t, "abee", .None, [11, 7, 8])
+    let short = Tokenizer.from_json(json_with(NORM, PRE, "[]", "4"))?
+    check_ids(short, "hello abc", .None, [11, 12])
+}
+
+test "unsupported and malformed input fail" {
+    let other = r#"{"type":"Whitespace"}"#
+    assert refusal(json_with(NORM, other, "[]", "100")).starts_with("unsupported tokenizer")
+    assert refusal(json_with("null", PRE, "[]", "100")).starts_with("unsupported tokenizer")
+    let flagged = r#"[{"content":"x","single_word":true,"lstrip":false,"rstrip":false,"normalized":false}]"#
+    assert refusal(json_with(NORM, PRE, flagged, "100")).starts_with("unsupported tokenizer")
+    assert refusal(json_with(NORM, PRE, "null", "100")).starts_with("malformed")
+    assert refusal(json_with(NORM, PRE, "[]", "-1")).starts_with("malformed")
+    assert refusal(std.bytes.of_str("")).starts_with("malformed")
+    assert refusal(std.bytes.of_str("{\"model\":")).starts_with("malformed")
+    assert refusal(std.bytes.of_str("[1]")).starts_with("malformed")
+    assert refusal(std.bytes.of_str("{} x")).starts_with("malformed")
+    assert refusal(std.bytes.of_str("{}")).starts_with("unsupported")
+    let bad: Vec<u8> = Vec.new()
+    bad.push(255)
+    assert refusal(bad).starts_with("malformed")
+}
+
+fn unigram_json(normalizer: str, pre: str, model_extra: str) -> Vec<u8> {
+    let parts: Vec<str> = Vec.new()
+    parts.push(r#"{"added_tokens":[],"normalizer":"#)
+    parts.push(normalizer.clone())
+    parts.push(r#","pre_tokenizer":"#)
+    parts.push(pre.clone())
+    parts.push(r#","model":{"type":"Unigram","#)
+    parts.push(model_extra.clone())
+    parts.push("}}")
+    let s = ""
+    for p in parts { s.push(p) }
+    std.bytes.of_str(s)
+}
+
+const META: str = r#"{"type":"Metaspace","replacement":"▁","prepend_scheme":"always","split":false}"#
+const STEPS: str = r#"{"type":"Sequence","normalizers":[{"type":"Replace","pattern":{"String":"!"},"content":" ! "},{"type":"Replace","pattern":{"Regex":"\\s+"},"content":" "},{"type":"Strip","strip_left":true,"strip_right":true}]}"#
+// ids: 0 unk, 1 "▁", 2 a, 3 b, 4 ab, 5 ▁a, 6 "▁!", 7 xy, 8 c, 9 d, 10 cd
+const PIECES: str = r#""unk_id":0,"vocab":[["<unk>",0],["▁",-2],["a",-1],["b",-1],["ab",-2],["▁a",-1.5],["▁!",-1],["xy",-1],["c",-1],["d",-1],["cd",-1.5]]"#
+
+test "unigram picks the best path, keeps the first on a tie and fuses unknowns" {
+    let t = Tokenizer.from_json(unigram_json(STEPS, META, PIECES))?
+    // "▁ab": [▁a b] -2.5 beats [▁ ab] -4; "cd" -1.5 beats [c d] -2.
+    check_ids(t, "ab cd", .None, [5, 3, 1, 10])
+    // Unknown "qqq" is one unk, which `tokenize` drops.
+    check_ids(t, "qqqa", .None, [1, 2])
+    // Equal scores: the earlier start found it first.
+    let tie = Tokenizer.from_json(unigram_json(STEPS, META, r#""unk_id":0,"vocab":[["<unk>",0],["▁",-1],["a",-1],["▁a",-2]]"#))?
+    check_ids(tie, "a", .None, [3])
+}
+
+test "unigram normalizer steps and metaspace" {
+    let t = Tokenizer.from_json(unigram_json(STEPS, META, PIECES))?
+    check_ids(t, "  a!\t\n a  ", .None, [5, 6, 5])
+    check_ids(t, "▁a", .None, [5])
+    check_ids(t, "a b", .Some(1), [5])
+    check_ids(t, " \t ", .None, [])
+}
+
+test "unigram byte fallback spells an unknown run, repeated pieces keep the last id" {
+    let t = Tokenizer.from_json(unigram_json(STEPS, META, r#""unk_id":0,"byte_fallback":true,"vocab":[["<unk>",0],["▁",-1],["<0x71>",-1],["<0x72>",-1],["a",-1],["a",-1]]"#))?
+    check_ids(t, "qra", .None, [1, 2, 3, 5])
+}
+
+test "scores round like serde_json" {
+    let pow10 = pow10_table()?
+    let p = pow10.view_of()
+    assert serde_f64(std.bytes.of_str("-10.70358598286525"), p)? < 0.0
+    assert serde_f64(std.bytes.of_str("123e-2"), p)? == 1.23
+    assert serde_f64(std.bytes.of_str("1.00000000000000000000000009"), p)? == 1.0
+    assert serde_f64(std.bytes.of_str("0e999999999999"), p)? == 0.0
+}
+
+test "unigram refuses what it cannot reproduce" {
+    let bert = r#"{"type":"Precompiled","precompiled_charsmap":""}"#
+    assert refusal(unigram_json(bert, META, PIECES)) == "unsupported tokenizer: normalizer `Precompiled`"
+    let regex = r#"{"type":"Replace","pattern":{"Regex":"a+"},"content":"b"}"#
+    assert refusal(unigram_json(regex, META, PIECES)) == "unsupported tokenizer: Replace regex other than \\s+"
+    let split = r#"{"type":"Metaspace","replacement":"▁","prepend_scheme":"always","split":true}"#
+    assert refusal(unigram_json(STEPS, split, PIECES)) == "unsupported tokenizer: Metaspace split"
+    assert refusal(unigram_json(STEPS, META, r#""unk_id":null,"vocab":[["a",0]]"#)) == "unsupported tokenizer: missing `unk_id`"
+    assert refusal(unigram_json(STEPS, META, r#""unk_id":1,"vocab":[["a",0]]"#)) == "malformed tokenizer.json: unk_id is not in the vocab"
+    assert refusal(unigram_json(STEPS, META, r#""unk_id":0,"vocab":[["a",1e999]]"#)) != "loaded"
+    assert refusal(unigram_json(STEPS, META, r#""unk_id":0,"vocab":[["a"]]"#)) == "malformed tokenizer.json: vocab entry is not [piece, score]"
+}

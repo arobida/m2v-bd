@@ -7,3 +7,4 @@
 *.o
 *.obj
 /m2v_bd
+/tools/ucd-gen/target/

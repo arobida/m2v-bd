@@ -1,0 +1,103 @@
+namespace m2v_bd
+
+priv fn st_file(header: str, data: [u8]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    out.push_u64_le(std.bytes.of_str(header).len())
+    for b in std.bytes.of_str(header) { out.push(b) }
+    for b in data { out.push(b) }
+    out
+}
+
+priv fn st_one(dtype: str, shape: str, begin: u64, end: u64) -> str {
+    "{\"t\":{\"dtype\":\"$dtype\",\"shape\":$shape,\"data_offsets\":[$begin,$end]}}"
+}
+
+priv fn st_get(data: [u8]) -> Tensor fails { SafetensorsError } {
+    let s = SafeTensors.parse(data)?
+    let .Some(t) = s.find("t") else { fail SafetensorsError { message: "no t" } }
+    t
+}
+
+priv fn st_err(data: [u8], needle: str) -> bool {
+    try {
+        let _ = SafeTensors.parse(data)?
+        false
+    } catch {
+        SafetensorsError { message } => dbg(message).contains(needle)
+    }
+}
+
+test "f32 with metadata and padding" {
+    let f = st_file("{\"__metadata__\":{\"format\":\"pt\"},\"t\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,8]}}   ", b"\x00\x00\x80\x3f\x00\x00\x00\xc0")
+    let t = st_get(f)?
+    assert t.shape.len() == 1 && t.shape[0] == 2 && t.end == f.len() && t.begin == f.len() - 8
+    let v = t.to_f32(f)?
+    assert v.len() == 2 && v[0] == 1.0 && v[1] == -2.0
+}
+
+test "f16 normal, negative, subnormal, infinity" {
+    let f = st_file(st_one("F16", "[2,2]", 0, 8), b"\x00\x3c\x00\xc0\x01\x00\x00\xfc")
+    let v = st_get(f)?.to_f32(f)?
+    assert v.len() == 4 && v[0] == 1.0 && v[1] == -2.0
+    assert v[2] == std.f32.from_bits(0x33800000)
+    assert v[3] == std.f32.from_bits(0xff800000)
+}
+
+test "f64 i8 i32 i64" {
+    let f = st_file(st_one("F64", "[]", 0, 8), b"\x00\x00\x00\x00\x00\x00\xf8\xbf")
+    let v = st_get(f)?.to_f32(f)?
+    assert v.len() == 1 && v[0] == -1.5
+    let g = st_file(st_one("I8", "[3]", 0, 3), b"\x80\xff\x7f")
+    let w = st_get(g)?.to_i8(g)?
+    assert w.len() == 3 && w[0] == -128 && w[1] == -1 && w[2] == 127
+    let h = st_file(st_one("I32", "[1]", 0, 4), b"\xff\xff\xff\x7f")
+    let x = st_get(h)?.to_u64(h)?
+    assert x.len() == 1 && x[0] == 2147483647
+    let i = st_file(st_one("I64", "[1]", 0, 8), b"\x05\x00\x00\x00\x01\x00\x00\x00")
+    let y = st_get(i)?.to_u64(i)?
+    assert y.len() == 1 && y[0] == 4294967301
+}
+
+priv fn st_u64_fails(data: [u8]) -> bool {
+    try {
+        let _ = st_get(data)?.to_u64(data)?
+        false
+    } catch {
+        SafetensorsError { message } => message.contains("negative") || message.contains("cannot decode")
+    }
+}
+
+test "decode failures" {
+    assert st_u64_fails(st_file(st_one("I32", "[1]", 0, 4), b"\xff\xff\xff\xff"))
+    assert st_u64_fails(st_file(st_one("I64", "[1]", 0, 8), b"\x00\x00\x00\x00\x00\x00\x00\x80"))
+    assert st_u64_fails(st_file(st_one("I8", "[1]", 0, 1), b"\x01"))
+}
+
+test "malformed files fail" {
+    assert st_err(b"\x01\x00", "too small")
+    assert st_err(b"\xff\xff\xff\xff\xff\xff\xff\xff{}", "too large")
+    assert st_err(b"\x09\x00\x00\x00\x00\x00\x00\x00{}", "exceeds the file")
+    assert st_err(st_file("{\"t\":", b""), "JSON")
+    assert st_err(st_file("{} x", b""), "trailing")
+    assert st_err(st_file("[]", b""), "JSON")
+    assert st_err(st_file(st_one("F32", "[2]", 0, 8), b"\x00\x00\x00\x00"), "invalid offsets")
+    assert st_err(st_file(st_one("F32", "[1]", 4, 0), b"\x00\x00\x00\x00"), "invalid offsets")
+    assert st_err(st_file(st_one("F32", "[4294967296,4294967296]", 0, 4), b"\x00\x00\x00\x00"), "overflows")
+    assert st_err(st_file(st_one("F32", "[2]", 0, 4), b"\x00\x00\x00\x00"), "need 8 bytes")
+    assert st_err(st_file(st_one("Q4", "[1]", 0, 2), b"\x00\x00"), "unsupported dtype Q4")
+    assert st_err(st_file(st_one("I8", "[-1]", 0, 1), b"\x00"), "JSON")
+    assert st_err(st_file(st_one("I8", "[1]", 1, 2), b"\x00\x00"), "contiguous")
+    assert st_err(st_file(st_one("I8", "[1]", 0, 1), b"\x00\x00"), "cover")
+    assert st_err(st_file("{\"a\":{\"dtype\":\"I8\",\"shape\":[1],\"data_offsets\":[0,1]},\"b\":{\"dtype\":\"I8\",\"shape\":[1],\"data_offsets\":[0,1]}}", b"\x00"), "contiguous")
+    assert st_err(st_file("{\"__metadata__\":{\"a\":1}}", b""), "JSON")
+    assert st_err(st_file("{\"t\":{\"dtype\":\"I8\",\"shape\":[]}}", b""), "data_offsets")
+}
+
+test "an unused tensor of another dtype does not reject the file" {
+    let f = st_file("{\"u\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]},\"t\":{\"dtype\":\"I8\",\"shape\":[1],\"data_offsets\":[1,2]}}", b"\x07\xff")
+    let s = SafeTensors.parse(f)?
+    let .Some(t) = s.find("t") else { assert false; return }
+    assert t.to_i8(f)?[0] == -1
+    let .Some(u) = s.find("u") else { assert false; return }
+    assert (try u.to_f32(f)).is_err()
+}

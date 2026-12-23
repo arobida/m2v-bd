@@ -1,0 +1,98 @@
+namespace m2v_bd
+
+fn touch_files(root: str, files: [str]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for file in files {
+        let path = std.path.join(root, file)
+        if std.path.parent_view_in(std.path.host_flavor(), path) is .Some(parent) {
+            std.sys.Fs.make_dir_all(parent.clone())?
+        }
+        std.sys.write_text(path, "x")?
+    }
+}
+
+fn error_of(input: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    try {
+        let _ = resolve_model_files(input)?
+        ""
+    } catch {
+        ModelError { message } => message.clone()
+    }
+}
+
+test "local layouts resolve in priority order" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("m2v")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.join("repo/inner")?
+        // Parent layout: config beside the folder, model inside it.
+        touch_files(dir, ["tokenizer.json", "model.safetensors"])?
+        touch_files(tmp.join("repo")?, ["config_sentence_transformers.json"])?
+        assert resolve_model_files(dir)?.config == tmp.join("repo/config_sentence_transformers.json")?
+        touch_files(dir, ["config_sentence_transformers.json", "0_StaticEmbedding/tokenizer.json", "0_StaticEmbedding/model.safetensors"])?
+        std.sys.Fs.remove(std.path.join(dir, "tokenizer.json"))?
+        let sub = resolve_model_files(dir)?
+        assert sub.config == std.path.join(dir, "config_sentence_transformers.json")
+        assert sub.model == std.path.join(dir, "0_StaticEmbedding/model.safetensors")
+        touch_files(dir, ["tokenizer.json"])?
+        assert resolve_model_files(dir)?.model == std.path.join(dir, "model.safetensors")
+        assert resolve_model_files(dir)?.config == std.path.join(dir, "config_sentence_transformers.json")
+        touch_files(dir, ["config.json"])?
+        assert resolve_model_files(dir)?.config == std.path.join(dir, "config.json")
+    }
+}
+
+test "local folder with missing files is an error, not a download" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("m2v")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.join("m")?
+        touch_files(dir, ["config.json", "tokenizer.json"])?
+        assert error_of(dir).starts_with("no valid model layout found")
+    }
+}
+
+test "parent folders match Rust" {
+    assert (parent_folder("a/b/") ?? "none") == "a"
+    assert (parent_folder("a") ?? "none") == ""
+    assert (parent_folder("/a") ?? "none") == "/"
+    assert (parent_folder("/") ?? "none") == "none"
+}
+
+test "repo ID validation" {
+    for good in ["name", "minishlab/potion-base-2M", "a_b/c.d"] {
+        assert valid_repo_id(good)
+    }
+    for bad in ["", "a/", "/a", "a/b/c", "-a", "a/-b", ".a", "a/..", "a..b", "a b", "a?x", "a%2e", "a\\b", "a\nb", "caf\u{e9}"] {
+        assert !valid_repo_id(bad)
+    }
+}
+
+test "cache folders do not collide" {
+    assert cache_folder_name("a/b") != cache_folder_name("a_b")
+    assert cache_folder_name("a/b") != cache_folder_name("a--b")
+    assert cache_folder_name("A/b") == "~a+b"
+    assert cache_folder_name("a/b") == "a+b"
+}
+
+test "a 404 falls through to the next layout" {
+    let found = resolve_hub_model_files("d", { file => file != "config.json" })
+    assert found is .Some(files) && files.config == "d/config_sentence_transformers.json" && files.model == "d/model.safetensors"
+    let nested = resolve_hub_model_files("d", { file => file == "config_sentence_transformers.json" || file.starts_with("0_StaticEmbedding/") })
+    assert nested is .Some(files) && files.model == "d/0_StaticEmbedding/model.safetensors"
+    assert resolve_hub_model_files("d", { _ => false }) is .None
+}
+
+test "cached files are reused without running curl" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("m2v")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let cache = tmp.join("m2v-bd/own+repo")?
+        touch_files(cache, ["config_sentence_transformers.json", "tokenizer.json", "model.safetensors"])?
+        let root = tmp.path().clone()
+        provide { std.sys.Env.Test, std.sys.Process.Test } {
+            std.sys.Env.Test.set("XDG_CACHE_HOME", root)
+            // A download would add config.json, which outranks the cached layout.
+            assert resolve_model_files("own/repo")?.config == std.path.join(cache, "config_sentence_transformers.json")
+        }
+    }
+}

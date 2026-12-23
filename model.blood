@@ -1,0 +1,209 @@
+namespace m2v_bd
+
+/// `max_length` of a config that does not set one.
+const DEFAULT_MAX_LENGTH: u64 = 512
+
+/// Rust sums int8 rows in i32 and widens to f32 at least this often.
+const INT_CHUNK: u64 = 16777215
+
+pub enum Embeddings {
+    F32(Vec<f32>),
+    I8(Vec<i8>),
+}
+
+/// A dense Model2Vec model. Built only by `from_bytes`, which checks that no
+/// token id can reach outside `embeddings`.
+pub struct StaticModel {
+    priv tokenizer: Tokenizer,
+    priv embeddings: Embeddings,
+    priv dim: u64,
+    priv weights: Option<Vec<f32>>,
+    priv mapping: Option<Vec<u64>>,
+    priv max_length: Option<u64>,
+    priv normalize: bool,
+}
+
+@derive(Copy)
+priv struct ModelConfig {
+    normalize: bool,
+    max_length: Option<u64>,
+}
+
+priv fn model_fail<T>(move message: str) -> T fails { ModelError } {
+    fail ModelError { message }
+}
+
+/// As `serde_json::Value`: a repeated key keeps its last value, and a config
+/// that is not an object has no keys.
+priv fn model_config(config: [u8]) -> ModelConfig fails { ModelError, std.json.Bad } {
+    if !std.bytes.is_valid_utf8(config) { model_fail<()>("failed to parse config.json: not UTF-8")? }
+    let whole = std.json.Cursor.new(config)
+    whole.skip_value()?
+    if !whole.at_end() { model_fail<()>("failed to parse config.json: trailing data")? }
+
+    let normalize = true
+    let max_length: Option<u64> = .Some(DEFAULT_MAX_LENGTH)
+    let root = std.json.Cursor.new(config)
+    if root.kind()? == std.json.Kind.Object {
+        while root.next_field()? is .Some(f) {
+            let key = f.key_str()?
+            if key == "normalize" {
+                normalize = true
+                if f.value.kind()? == std.json.Kind.Bool { normalize = f.value.as_bool()? }
+            } else if key == "max_length" {
+                if f.value.kind()? == std.json.Kind.Null {
+                    max_length = .None
+                } else {
+                    try {
+                        max_length = .Some(f.value.as_u64()?)
+                    } catch {
+                        std.json.Bad { .. } => model_fail<()>("invalid max_length in config.json")?,
+                    }
+                }
+            }
+        }
+    }
+    ModelConfig { normalize, max_length }
+}
+
+priv fn model_load(move tokenizer: Tokenizer, model: [u8], config: ModelConfig) -> StaticModel fails { ModelError, SafetensorsError } {
+    let file = SafeTensors.parse(model)?
+    let found = file.find("embeddings")
+    if found is .None { found = file.find("0") }
+    if found is .None { found = file.find("embedding.weight") }
+    let .Some(tensor) = found else { fail ModelError { message: "embeddings tensor not found" } }
+    if tensor.shape.len() != 2 { model_fail<()>("embedding tensor is not 2-D")? }
+    let rows = tensor.shape[0]
+    let dim = tensor.shape[1]
+    if dim == 0 { model_fail<()>("embedding dimension must be greater than 0")? }
+
+    // `SafeTensors.parse` guarantees the data holds exactly rows * dim elements.
+    let embeddings = if tensor.dtype == "F32" || tensor.dtype == "F16" {
+        Embeddings.F32(tensor.to_f32(model)?)
+    } else if tensor.dtype == "I8" {
+        Embeddings.I8(tensor.to_i8(model)?)
+    } else {
+        model_fail("unsupported tensor dtype: ${tensor.dtype}")?
+    }
+
+    let weights: Option<Vec<f32>> = .None
+    if file.find("weights") is .Some(t) { weights = .Some(t.to_f32(model)?) }
+    let mapping: Option<Vec<u64>> = .None
+    if file.find("mapping") is .Some(t) { mapping = .Some(t.to_u64(model)?) }
+
+    let tokens = tokenizer.id_bound()
+    let mapped: u64 = 0
+    if mapping is .Some(m) {
+        mapped = m.len()
+        for tok in 0..std.num.min(mapped, tokens) {
+            if m[tok] >= rows {
+                model_fail<()>("token_mapping maps token $tok to row ${m[tok]}, but embeddings has $rows rows")?
+            }
+        }
+    }
+    // Tokens past the mapping (all of them without one) use their own id as the row.
+    if mapped < tokens && tokens > rows {
+        model_fail<()>("embeddings has $rows rows and token_mapping $mapped entries, but the tokenizer has $tokens tokens")?
+    }
+
+    StaticModel {
+        tokenizer,
+        embeddings,
+        dim,
+        weights,
+        mapping,
+        max_length: config.max_length,
+        normalize: config.normalize,
+    }
+}
+
+/// Loads a model from the bytes of `tokenizer.json`, `model.safetensors` and `config.json`.
+pub fn StaticModel.from_bytes(tokenizer: [u8], model: [u8], config: [u8]) -> StaticModel fails { ModelError } {
+    try {
+        let cfg = model_config(config)?
+        model_load(Tokenizer.from_json(tokenizer)?, model, cfg)?
+    } catch {
+        ModelError { message } => fail ModelError { message },
+        BadTokenizer { message } => fail ModelError { message },
+        SafetensorsError { message } => fail ModelError { message: "invalid model.safetensors: $message" },
+        std.json.Bad { .. } => fail ModelError { message: "failed to parse config.json" },
+    }
+}
+
+priv fn model_row(m: StaticModel, tok: u64) -> u64 {
+    if m.mapping is .Some(map) {
+        if tok < map.len() { return map[tok] }
+    }
+    tok
+}
+
+priv fn model_weight(m: StaticModel, tok: u64) -> f32 {
+    if m.weights is .Some(w) {
+        if tok < w.len() { return w[tok] }
+    }
+    1.0
+}
+
+/// The mean of the rows of `ids`, L2-normalized if the model says so.
+priv fn model_pool(m: StaticModel, ids: [u32]) -> Vec<f32> {
+    let dim = m.dim
+    let sum = Vec.with_capacity<f32>(dim)
+    for _ in 0..dim { sum.push(0.0) }
+    match m.embeddings {
+        .F32(table) => {
+            for id in ids {
+                let tok = id.to_u64()
+                let at = model_row(m, tok) * dim
+                let row: [f32] = table[at..at + dim]
+                let scale = model_weight(m, tok)
+                for j in 0..dim { sum[j] += row[j] * scale }
+            }
+        },
+        .I8(table) => {
+            if m.weights is .Some(_) {
+                for id in ids {
+                    let tok = id.to_u64()
+                    let at = model_row(m, tok) * dim
+                    let row: [i8] = table[at..at + dim]
+                    let scale = model_weight(m, tok)
+                    for j in 0..dim { sum[j] += row[j].to_f32() * scale }
+                }
+            } else {
+                let acc = Vec.with_capacity<i32>(dim)
+                for _ in 0..dim { acc.push(0) }
+                for i in 0..ids.len() {
+                    let at = model_row(m, ids[i].to_u64()) * dim
+                    let row: [i8] = table[at..at + dim]
+                    for j in 0..dim { acc[j] += row[j].to_i32() }
+                    if (i + 1) % INT_CHUNK == 0 || i + 1 == ids.len() {
+                        for j in 0..dim {
+                            sum[j] += acc[j].to_f32()
+                            acc[j] = 0
+                        }
+                    }
+                }
+            }
+        },
+    }
+
+    let denom = std.num.max(ids.len(), 1).to_f32()
+    for j in 0..dim { sum[j] /= denom }
+    if m.normalize {
+        // Sum the squares in 16 lanes, then the tail, to round as Rust does.
+        let lanes: [f32; 16] = [0.0; 16]
+        let whole = dim - dim % 16
+        for j in 0..whole { lanes[j % 16] += sum[j] * sum[j] }
+        let sq: f32 = 0.0
+        for l in 0..16 { sq += lanes[l] }
+        for j in whole..dim { sq += sum[j] * sum[j] }
+        let norm = std.f32.max(sq.sqrt(), 0.000000000001)
+        for j in 0..dim { sum[j] /= norm }
+    }
+    sum
+}
+
+/// Embeds one text with the model's `max_length` and `normalize` settings.
+pub fn StaticModel.encode(m: StaticModel, text: str) -> Vec<f32> {
+    let ids = m.tokenizer.tokenize(text, m.max_length)
+    model_pool(m, ids)
+}

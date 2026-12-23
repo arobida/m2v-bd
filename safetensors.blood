@@ -1,0 +1,203 @@
+namespace m2v_bd
+
+/// Same limit as the Rust safetensors crate.
+pub const SAFETENSORS_MAX_HEADER: u64 = 100000000
+
+pub struct SafetensorsError { message: str }
+
+/// `begin..end` are absolute byte offsets into the buffer given to `SafeTensors.parse`.
+pub struct Tensor {
+    dtype: str,
+    shape: Vec<u64>,
+    begin: u64,
+    end: u64,
+}
+
+/// Header index only: the file bytes stay with the caller. `names` is in header order.
+pub struct SafeTensors {
+    names: Vec<str>,
+    tensors: Map<str, Tensor>,
+}
+
+priv fn st_fail<T>(move message: str) -> T fails { SafetensorsError } {
+    fail SafetensorsError { message }
+}
+
+/// Every dtype the Rust crate knows, so an unused tensor cannot reject the file; decoders accept fewer.
+priv fn st_size(dtype: str) -> u64 fails { SafetensorsError } {
+    if dtype == "F32" || dtype == "I32" || dtype == "U32" {
+        4
+    } else if dtype == "F64" || dtype == "I64" || dtype == "U64" {
+        8
+    } else if dtype == "F16" || dtype == "BF16" || dtype == "I16" || dtype == "U16" {
+        2
+    } else if dtype == "I8" || dtype == "U8" || dtype == "BOOL" || dtype == "F8_E5M2" || dtype == "F8_E4M3" {
+        1
+    } else {
+        st_fail("unsupported dtype $dtype")?
+    }
+}
+
+priv fn st_entry(name: str, value: std.json.Cursor, base: u64, data_len: u64) -> Tensor fails { SafetensorsError, std.json.Bad } {
+    let c = value
+    let dtype: Option<str> = .None
+    let shape: Option<Vec<u64>> = .None
+    let offsets: Option<Vec<u64>> = .None
+    while c.next_field()? is .Some(f) {
+        let key = f.key_str()?
+        if key == "dtype" {
+            if dtype is .Some(_) { st_fail<()>("tensor $name: duplicate dtype")? }
+            dtype = .Some(f.value.as_str()?)
+        } else if key == "shape" || key == "data_offsets" {
+            let list = Vec.new<u64>()
+            let items = f.value
+            while items.next_elem()? is .Some(item) {
+                list.push(item.as_u64()?)
+            }
+            if key == "shape" {
+                if shape is .Some(_) { st_fail<()>("tensor $name: duplicate shape")? }
+                shape = .Some(list)
+            } else {
+                if offsets is .Some(_) { st_fail<()>("tensor $name: duplicate data_offsets")? }
+                offsets = .Some(list)
+            }
+        } else {
+            let _ = f.value.raw()?
+        }
+    }
+    let .Some(dtype) = dtype else { fail SafetensorsError { message: "tensor $name: missing dtype" } }
+    let .Some(shape) = shape else { fail SafetensorsError { message: "tensor $name: missing shape" } }
+    let .Some(offsets) = offsets else { fail SafetensorsError { message: "tensor $name: missing data_offsets" } }
+    if offsets.len() != 2 { st_fail<()>("tensor $name: data_offsets must have 2 entries")? }
+    let begin = offsets[0]
+    let end = offsets[1]
+    if begin > end || end > data_len { st_fail<()>("tensor $name: invalid offsets $begin..$end")? }
+    let bytes = st_size(dtype)?
+    try {
+        for d in shape {
+            bytes = std.u64.checked_mul(bytes, d)?
+        }
+    } catch {
+        std.Overflow { .. } => st_fail<()>("tensor $name: shape overflows")?,
+    }
+    if bytes != end - begin { st_fail<()>("tensor $name: shape and dtype need $bytes bytes, offsets give ${end - begin}")? }
+    Tensor { dtype, shape, begin: base + begin, end: base + end }
+}
+
+priv fn st_header(json: [u8], base: u64, data_len: u64) -> SafeTensors fails { SafetensorsError, std.json.Bad } {
+    let c = std.json.Cursor.new(json)
+    let names = Vec.new<str>()
+    let tensors = Map.new<str, Tensor>()
+    let ranges = Vec.new<(u64, u64)>()
+    let seen_metadata = false
+    while c.next_field()? is .Some(f) {
+        let name = f.key_str()?
+        if name == "__metadata__" {
+            if seen_metadata { st_fail<()>("duplicate __metadata__")? }
+            seen_metadata = true
+            let meta = f.value
+            if meta.kind()? != std.json.Kind.Null {
+                while meta.next_field()? is .Some(m) {
+                    let _ = m.key_str()?
+                    let _ = m.value.as_str()?
+                }
+                if !meta.at_end() { st_fail<()>("invalid __metadata__")? }
+            }
+        } else {
+            if tensors.contains(name) { st_fail<()>("duplicate tensor $name")? }
+            let t = st_entry(name, f.value, base, data_len)?
+            ranges.push((t.begin - base, t.end - base))
+            names.push(name.clone())
+            tensors.insert(name, t)
+        }
+    }
+    if !c.at_end() { st_fail<()>("invalid header: trailing data")? }
+    // Tensors must tile the data section: no gaps, overlaps or trailing bytes.
+    ranges.sort()
+    let at: u64 = 0
+    for r in ranges {
+        if r.0 != at { st_fail<()>("tensor offsets are not contiguous at $at")? }
+        at = r.1
+    }
+    if at != data_len { st_fail<()>("tensors cover $at of $data_len data bytes")? }
+    SafeTensors { names, tensors }
+}
+
+pub fn SafeTensors.parse(data: [u8]) -> SafeTensors fails { SafetensorsError } {
+    if data.len() < 8 { st_fail<()>("file too small for header length")? }
+    let n = std.bytes.load_u64_le(data, 0)
+    if n > SAFETENSORS_MAX_HEADER { st_fail<()>("header length $n is too large")? }
+    if n > data.len() - 8 { st_fail<()>("header length $n exceeds the file")? }
+    let json = data[8..8 + n]
+    if !std.bytes.is_valid_utf8(json) { st_fail<()>("header is not valid UTF-8")? }
+    try {
+        st_header(json, 8 + n, data.len() - 8 - n)?
+    } catch {
+        std.json.Bad { at, .. } => st_fail("invalid header JSON at byte $at")?,
+        SafetensorsError { message } => st_fail(message)?,
+    }
+}
+
+pub fn SafeTensors.find(s: SafeTensors, name: str) -> Option<Tensor> {
+    s.tensors.lookup(name)
+}
+
+/// The tensor's bytes; rechecked so a `Tensor` from another buffer cannot read out of bounds.
+priv fn st_raw(data: [u8], t: Tensor, want: str) -> [u8] from { data } fails { SafetensorsError } {
+    if t.dtype != want { st_fail<()>("expected dtype $want, found ${t.dtype}")? }
+    let size = st_size(want)?
+    if t.begin > t.end || t.end > data.len() || (t.end - t.begin) % size != 0 {
+        st_fail<()>("tensor range ${t.begin}..${t.end} is invalid for this buffer")?
+    }
+    data[t.begin..t.end]
+}
+
+/// F32, F16 (widened) or F64 (narrowed).
+pub fn Tensor.to_f32(t: Tensor, data: [u8]) -> Vec<f32> fails { SafetensorsError } {
+    if t.dtype != "F32" && t.dtype != "F16" && t.dtype != "F64" {
+        st_fail<()>("cannot decode dtype ${t.dtype} as f32")?
+    }
+    let raw = st_raw(data, t, t.dtype)?
+    let size = st_size(t.dtype)?
+    let out = Vec.with_capacity<f32>(raw.len() / size)
+    let at: u64 = 0
+    while at < raw.len() {
+        if size == 4 {
+            out.push(std.f32.from_bits(std.bytes.load_u32_le(raw, at)))
+        } else if size == 2 {
+            out.push(std.f16.from_bits(std.bytes.load_u16_le(raw, at)).to_f32())
+        } else {
+            out.push(std.f64.from_bits(std.bytes.load_u64_le(raw, at)).to_f32())
+        }
+        at += size
+    }
+    out
+}
+
+pub fn Tensor.to_i8(t: Tensor, data: [u8]) -> Vec<i8> fails { SafetensorsError } {
+    let raw = st_raw(data, t, "I8")?
+    let out = Vec.with_capacity<i8>(raw.len())
+    for b in raw {
+        out.push(b.to_i8())
+    }
+    out
+}
+
+/// I32 or I64; a negative value fails.
+pub fn Tensor.to_u64(t: Tensor, data: [u8]) -> Vec<u64> fails { SafetensorsError } {
+    if t.dtype != "I32" && t.dtype != "I64" {
+        st_fail<()>("cannot decode dtype ${t.dtype} as u64")?
+    }
+    let raw = st_raw(data, t, t.dtype)?
+    let size = st_size(t.dtype)?
+    let max: u64 = if size == 4 { 0x7fffffff } else { 0x7fffffffffffffff }
+    let out = Vec.with_capacity<u64>(raw.len() / size)
+    let at: u64 = 0
+    while at < raw.len() {
+        let v = if size == 4 { std.bytes.load_u32_le(raw, at).to_u64() } else { std.bytes.load_u64_le(raw, at) }
+        if v > max { st_fail<()>("negative value at element ${at / size}")? }
+        out.push(v)
+        at += size
+    }
+    out
+}

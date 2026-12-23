@@ -1,0 +1,62 @@
+/// Index of the last entry of sorted `t` that is `<= c`, plus one (0 if none).
+fn ucd_upper(t: [u32], c: u32) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = t.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if t[mid] <= c { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+fn ucd_in(lo: [u32], hi: [u32], c: u32) -> bool {
+    let n = ucd_upper(lo, c)
+    n > 0 && c <= hi[n - 1]
+}
+
+pub fn ucd_combining_class(c: u32) -> u32 {
+    if c < 0x300 { return 0 }
+    let n = ucd_upper(CCC_LO, c)
+    if n > 0 && c <= CCC_HI[n - 1] { CCC_VALUE[n - 1] } else { 0 }
+}
+
+pub fn ucd_is_nonspacing_mark(c: u32) -> bool { c >= 0x300 && ucd_in(MARK_LO, MARK_HI, c) }
+
+/// General category Other (Cc, Cf, Cs, Co) as unicode_categories defines it.
+pub fn ucd_is_other(c: u32) -> bool { ucd_in(OTHER_LO, OTHER_HI, c) }
+
+pub fn ucd_is_punctuation(c: u32) -> bool { ucd_in(PUNCT_LO, PUNCT_HI, c) }
+
+pub fn ucd_is_whitespace(c: u32) -> bool { ucd_in(SPACE_LO, SPACE_HI, c) }
+
+/// Appends the full lowercase mapping of `c`.
+pub fn ucd_push_lowercase(mut out: Vec<u32>, c: u32) {
+    if c == 0x130 {
+        out.push('i')
+        out.push(0x307)
+        return
+    }
+    let n = ucd_upper(LOWER_FROM, c)
+    if n > 0 && LOWER_FROM[n - 1] == c { out.push(LOWER_TO[n - 1]) } else { out.push(c) }
+}
+
+/// Appends the full canonical decomposition of `c` (Hangul syllables algorithmically).
+pub fn ucd_push_decomposed(mut out: Vec<u32>, c: u32) {
+    if c < 0xC0 {
+        out.push(c)
+        return
+    }
+    if c >= 0xAC00 && c <= 0xD7A3 {
+        let s = c - 0xAC00
+        out.push(0x1100 + s / 588)
+        out.push(0x1161 + (s % 588) / 28)
+        if s % 28 != 0 { out.push(0x11A7 + s % 28) }
+        return
+    }
+    let n = ucd_upper(DECOMP_FROM, c)
+    if n > 0 && DECOMP_FROM[n - 1] == c {
+        for i in DECOMP_AT[n - 1].to_u64()..DECOMP_AT[n].to_u64() { out.push(DECOMP_TO[i]) }
+    } else {
+        out.push(c)
+    }
+}

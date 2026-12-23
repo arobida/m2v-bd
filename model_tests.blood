@@ -1,0 +1,167 @@
+namespace m2v_bd
+
+// Vocab: [UNK]=0, a=1, b=2, c=3. Median token length is 1.
+priv const MD_TOK: str = r###"{"added_tokens":[],"normalizer":{"type":"BertNormalizer","clean_text":true,"handle_chinese_chars":true,"strip_accents":null,"lowercase":true},"pre_tokenizer":{"type":"BertPreTokenizer"},"model":{"type":"WordPiece","unk_token":"[UNK]","continuing_subword_prefix":"##","max_input_chars_per_word":100,"vocab":{"[UNK]":0,"a":1,"b":2,"c":3}}}"###
+
+/// A tensor whose elements are `vals`, each `width` little-endian bytes.
+priv struct MdTensor { name: str, dtype: str, shape: str, width: u64, vals: Vec<u64> }
+
+priv fn md_t(name: str, dtype: str, shape: str, width: u64, vals: [u64]) -> MdTensor {
+    MdTensor { name: name.clone(), dtype: dtype.clone(), shape: shape.clone(), width, vals: vals.to_vec() }
+}
+
+priv fn md_f32(name: str, shape: str, vals: [f32]) -> MdTensor {
+    let bits: Vec<u64> = []
+    for v in vals { bits.push(v.to_bits().to_u64()) }
+    md_t(name, "F32", shape, 4, bits)
+}
+
+priv fn md_file(tensors: [MdTensor]) -> Vec<u8> {
+    let header = "{"
+    let data: Vec<u8> = []
+    for i in 0..tensors.len() {
+        let begin = data.len()
+        for v in tensors[i].vals {
+            let rest = v
+            for _ in 0..tensors[i].width {
+                data.push((rest % 256).to_u8())
+                rest /= 256
+            }
+        }
+        if i > 0 { header.push(",") }
+        header.push("\"${tensors[i].name}\":{\"dtype\":\"${tensors[i].dtype}\",\"shape\":${tensors[i].shape},\"data_offsets\":[$begin,${data.len()}]}")
+    }
+    header.push("}")
+    let out: Vec<u8> = []
+    out.push_u64_le(std.bytes.of_str(header).len())
+    for b in std.bytes.of_str(header) { out.push(b) }
+    for b in data { out.push(b) }
+    out
+}
+
+/// Rows: unk (9,9), a (3,4), b (1,0), c (0,2).
+priv fn md_emb() -> MdTensor { md_f32("embeddings", "[4,2]", [9.0, 9.0, 3.0, 4.0, 1.0, 0.0, 0.0, 2.0]) }
+
+priv fn md_i8() -> MdTensor { md_t("embeddings", "I8", "[4,2]", 1, [9, 9, 3, 4, 1, 0, 0, 254]) }
+
+priv fn md_load(tensors: [MdTensor], config: str) -> StaticModel fails { ModelError } {
+    let file = md_file(tensors)
+    StaticModel.from_bytes(std.bytes.of_str(MD_TOK), file, std.bytes.of_str(config))?
+}
+
+priv fn md_is(m: StaticModel, text: str, x: f32, y: f32) {
+    let v = m.encode(text)
+    assert v.len() == 2 && v[0] == x && v[1] == y
+}
+
+priv fn md_bad(tensors: [MdTensor], config: str, needle: str) {
+    try {
+        let _ = md_load(tensors, config)?
+        assert false
+    } catch {
+        ModelError { message } => assert dbg(message).contains(needle),
+    }
+}
+
+priv const MD_RAW: str = r#"{"normalize":false}"#
+
+test "f32 mean, normalize, empty text, unk skipping" {
+    let raw = md_load([md_emb()], MD_RAW)?
+    md_is(raw, "a b", 2.0, 2.0)
+    md_is(raw, "a zzz b", 2.0, 2.0)
+    md_is(raw, "", 0.0, 0.0)
+    md_is(raw, "zzz", 0.0, 0.0)
+    let unit = md_load([md_emb()], "{}")?
+    md_is(unit, "a", 0.6, 0.8)
+    md_is(unit, "", 0.0, 0.0)
+}
+
+test "normalize: null and non-bool mean true, last key wins, non-object is defaults" {
+    md_is(md_load([md_emb()], r#"{"normalize":null}"#)?, "a", 0.6, 0.8)
+    md_is(md_load([md_emb()], r#"{"normalize":"false"}"#)?, "a", 0.6, 0.8)
+    md_is(md_load([md_emb()], r#"{"normalize":true,"normalize":false}"#)?, "a", 3.0, 4.0)
+    md_is(md_load([md_emb()], "[1]")?, "a", 0.6, 0.8)
+}
+
+test "max_length cuts chars, then ids" {
+    md_is(md_load([md_emb()], r#"{"normalize":false,"max_length":2}"#)?, "a b", 3.0, 4.0)
+    md_is(md_load([md_emb()], r#"{"normalize":false,"max_length":0}"#)?, "a b", 0.0, 0.0)
+    md_is(md_load([md_emb()], r#"{"normalize":false,"max_length":null}"#)?, "a b", 2.0, 2.0)
+    // 1 b then 600 a: the default of 512 keeps only the first 256 words.
+    let long = "b "
+    for _ in 0..600 { long.push("a ") }
+    let v = md_load([md_emb()], MD_RAW)?.encode(long)
+    assert v[0] == 766.0 / 256.0
+}
+
+test "tensor name fallbacks and f16" {
+    let zero = md_t("0", "F16", "[4,2]", 2, [0, 0, 0x4200, 0x4400, 0, 0, 0, 0])
+    md_is(md_load([zero], MD_RAW)?, "a", 3.0, 4.0)
+    let st = md_t("embedding.weight", "F16", "[4,2]", 2, [0, 0, 0x4200, 0x4400, 0, 0, 0, 0])
+    md_is(md_load([st], MD_RAW)?, "a", 3.0, 4.0)
+}
+
+test "i8 integer sum and weighted i8" {
+    md_is(md_load([md_i8()], MD_RAW)?, "a c", 1.5, 1.0)
+    let w = md_f32("weights", "[2]", [5.0, 2.0])
+    md_is(md_load([md_i8(), w], MD_RAW)?, "a c", 3.0, 3.0)
+}
+
+test "weights f64, f32, f16; short weights default to 1" {
+    let f64s = md_t("weights", "F64", "[2]", 8, [0, 0x4000000000000000])
+    md_is(md_load([md_emb(), f64s], MD_RAW)?, "a b", 3.5, 4.0)
+    md_is(md_load([md_emb(), md_f32("weights", "[4]", [1.0, 1.0, 3.0, 1.0])], MD_RAW)?, "a b", 3.0, 2.0)
+    md_is(md_load([md_emb(), md_t("weights", "F16", "[2]", 2, [0, 0x4000])], MD_RAW)?, "a b", 3.5, 4.0)
+}
+
+test "mapping i32 and i64, short mapping falls back to the token id" {
+    let i32s = md_t("mapping", "I32", "[4]", 4, [0, 2, 2, 1])
+    md_is(md_load([md_emb(), i32s], MD_RAW)?, "a c", 2.0, 2.0)
+    md_is(md_load([md_emb(), md_t("mapping", "I64", "[2]", 8, [0, 3])], MD_RAW)?, "a b", 0.5, 1.0)
+    // Fewer rows than tokens is fine when the mapping covers the vocab.
+    let two = md_f32("embeddings", "[2,2]", [0.0, 0.0, 5.0, 6.0])
+    md_is(md_load([two, md_t("mapping", "I32", "[5]", 4, [0, 1, 1, 1, 7])], MD_RAW)?, "c", 5.0, 6.0)
+    // Weights are indexed by token id, not by row.
+    let w = md_f32("weights", "[4]", [1.0, 2.0, 1.0, 1.0])
+    md_is(md_load([md_emb(), w, md_t("mapping", "I32", "[4]", 4, [0, 2, 2, 2])], MD_RAW)?, "a", 2.0, 0.0)
+}
+
+test "validation failures" {
+    md_bad([md_f32("other", "[1]", [1.0])], "{}", "embeddings tensor not found")
+    md_bad([md_f32("embeddings", "[8]", [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])], "{}", "not 2-D")
+    md_bad([md_f32("embeddings", "[4,0]", [])], "{}", "greater than 0")
+    md_bad([md_t("embeddings", "F64", "[4,1]", 8, [0, 0, 0, 0])], "{}", "unsupported tensor dtype")
+    md_bad([md_f32("embeddings", "[3,1]", [0.0, 0.0, 0.0])], "{}", "has 3 rows")
+    md_bad([md_f32("embeddings", "[0,9]", [])], "{}", "has 0 rows")
+    md_bad([md_emb(), md_t("mapping", "I32", "[4]", 4, [0, 1, 4, 1])], "{}", "token 2 to row 4")
+    md_bad([md_emb(), md_t("mapping", "I32", "[2]", 4, [0, 0xffffffff])], "{}", "negative")
+    md_bad([md_f32("embeddings", "[2,1]", [0.0, 0.0]), md_t("mapping", "I32", "[2]", 4, [0, 1])], "{}", "has 4 tokens")
+    md_bad([md_emb(), md_t("mapping", "U8", "[1]", 1, [0])], "{}", "cannot decode dtype")
+    md_bad([md_emb(), md_t("weights", "I8", "[1]", 1, [0])], "{}", "cannot decode dtype")
+    md_bad([md_emb()], r#"{"max_length":-1}"#, "invalid max_length")
+    md_bad([md_emb()], r#"{"max_length":1.5}"#, "invalid max_length")
+    md_bad([md_emb()], r#"{"max_length":2.0}"#, "invalid max_length")
+    md_bad([md_emb()], r#"{"max_length":"3"}"#, "invalid max_length")
+    md_bad([md_emb()], r#"{"max_length":18446744073709551616}"#, "invalid max_length")
+    md_bad([md_emb()], "{", "config.json")
+    md_bad([md_emb()], "{} x", "config.json")
+}
+
+test "bad files fail" {
+    let cfg = std.bytes.of_str("{}")
+    let tok = std.bytes.of_str(MD_TOK)
+    let junk = std.bytes.of_str("junk")
+    let good = md_file([md_emb()])
+    for i in 0..2 {
+        try {
+            if i == 0 {
+                let _ = StaticModel.from_bytes(junk, good, cfg)?
+            } else {
+                let _ = StaticModel.from_bytes(tok, junk, cfg)?
+            }
+            assert false
+        } catch {
+            ModelError { message } => assert !message.is_empty(),
+        }
+    }
+}
