@@ -19,9 +19,13 @@ test "prints vectors as Rust's pretty debug format" {
 }
 
 test "json_text writes what std.json does" {
-    let rows: Vec<Vec<f32>> = [[0.0, -0.0, 1.0, -65.61361, 0.1, 0.00000015], [], [std.f32.MAX, -std.f32.MAX, -0.0000011754944, 1.0 / 0.0, 0.0 / 0.0, 16777216.0]]
-    assert std.text.from_utf8(json_text(rows, false))? == std.json.encode(rows)
-    assert std.text.from_utf8(json_text([rows[0].clone()], true))? == std.json.encode(rows[0])
-    let none: Vec<Vec<f32>> = []
-    assert std.text.from_utf8(json_text(none, false))? == "[]"
+    provide { std.tasks.PoolTasks } {
+        let rows: Vec<Vec<f32>> = [[0.0, -0.0, 1.0, -65.61361, 0.1, 0.00000015], [], [std.f32.MAX, -std.f32.MAX, -0.0000011754944, 1.0 / 0.0, 0.0 / 0.0, 16777216.0]]
+        assert std.text.from_utf8(json_text(rows, false))? == std.json.encode(rows)
+        assert std.text.from_utf8(json_text([rows[0].clone()], true))? == std.json.encode(rows[0])
+        let many: Vec<Vec<f32>> = Vec.from_fn(1000) { i => [i.to_f32(), 0.5] }
+        assert std.text.from_utf8(json_text(many, false))? == std.json.encode(many)
+        let none: Vec<Vec<f32>> = []
+        assert std.text.from_utf8(json_text(none, false))? == "[]"
+    }
 }

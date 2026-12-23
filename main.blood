@@ -71,22 +71,32 @@ priv fn push_debug(mut out: str, row: Vec<f32>, pad: str) {
     out.push("$pad]")
 }
 
-/// `rows` as `std.json.encode` writes them; that formats every number twice, to size its buffer first.
-pub fn json_text(rows: Vec<Vec<f32>>, single: bool) -> Vec<u8> {
+/// Texts or rows a thread takes at a time.
+const CHUNK: u64 = 64
+
+priv fn json_row(row: Vec<f32>) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
-    if !single { out.push_byte('[') }
+    out.push_byte('[')
     // No f32 takes more than 24 bytes.
     let text: [u8; 24] = [0; 24]
-    for r in 0..rows.len() {
+    for i in 0..row.len() {
+        if i > 0 { out.push_byte(',') }
+        let n: u64 = 0
+        std.json.put_f32(mut text, mut n, row[i])
+        out.push_bytes(text[0..n])
+    }
+    out.push_byte(']')
+    out
+}
+
+/// `rows` as `std.json.encode` writes them; that formats every number twice, to size its buffer first.
+pub fn json_text(rows: Vec<Vec<f32>>, single: bool) -> Vec<u8> needs { std.tasks.Tasks } {
+    let texts = std.tasks.par_map_dynamic(rows, CHUNK, json_row)
+    let out = std.bytes.Bytes.new()
+    if !single { out.push_byte('[') }
+    for r in 0..texts.len() {
         if r > 0 { out.push_byte(',') }
-        out.push_byte('[')
-        for i in 0..rows[r].len() {
-            if i > 0 { out.push_byte(',') }
-            let n: u64 = 0
-            std.json.put_f32(mut text, mut n, rows[r][i])
-            out.push_bytes(text[0..n])
-        }
-        out.push_byte(']')
+        out.push_bytes(texts[r])
     }
     if !single { out.push_byte(']') }
     std.bytes.Bytes.into_vec(move out)
@@ -110,7 +120,7 @@ pub fn debug_text(rows: Vec<Vec<f32>>, single: bool) -> str {
     out
 }
 
-priv fn run_encode(input: str, model: str, output: Option<str>, single: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { ModelError, std.sys.IoError, std.Malformed } {
+priv fn run_encode(input: str, model: str, output: Option<str>, single: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { ModelError, std.sys.IoError, std.Malformed } {
     let texts: Vec<str> = if !single && present(input) { std.sys.Fs.read_text(input)?.lines() } else { [input.clone()] }
     let files = resolve_model_files(model)?
     let m = StaticModel.from_bytes(
@@ -118,7 +128,7 @@ priv fn run_encode(input: str, model: str, output: Option<str>, single: bool) ne
         std.sys.Fs.read(files.model)?,
         std.sys.Fs.read(files.config)?,
     )?
-    let rows = [m.encode(text) for text in texts]
+    let rows = std.tasks.par_map_dynamic(texts, CHUNK) { text => m.encode(text) }
     if output is .Some(path) {
         std.sys.Fs.write(path, json_text(rows, single))?
     } else {
@@ -127,7 +137,7 @@ priv fn run_encode(input: str, model: str, output: Option<str>, single: bool) ne
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         try {
             match parse_args(std.os.args())? {
                 .Help => std.sys.Stdio.write_out(USAGE)?,
