@@ -1,0 +1,5 @@
+Package {
+    name: "m2v_bd"
+    version: "0.1.0"
+    entry: "m2v_bd.main"
+}
