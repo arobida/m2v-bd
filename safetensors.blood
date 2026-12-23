@@ -159,9 +159,21 @@ pub fn Tensor.to_f32(t: Tensor, data: [u8]) -> Vec<f32> fails { SafetensorsError
     let size = st_size(t.dtype)?
     let n = raw.len() / size
     if size == 4 {
-        Vec.from_fn(n) { i => std.f32.from_bits(std.bytes.load_u32_le(raw, i * 4)) }
+        let out: Vec<f32> = Vec.filled(n, 0.0)
+        let whole = n / 8 * 8
+        for i in 0..n / 8 {
+            std.simd.f32x8.store_slice(std.simd.f32x8.load(raw, i * 32), mut out, i * 8)
+        }
+        for i in whole..n { out[i] = std.f32.from_bits(std.bytes.load_u32_le(raw, i * 4)) }
+        out
     } else if size == 2 {
-        Vec.from_fn(n) { i => std.f16.from_bits(std.bytes.load_u16_le(raw, i * 2)).to_f32() }
+        let out: Vec<f32> = Vec.filled(n, 0.0)
+        let whole = n / 8 * 8
+        for i in 0..n / 8 {
+            std.simd.f32x8.store_slice(std.simd.f16x8.to_f32(std.simd.f16x8.load(raw, i * 16)), mut out, i * 8)
+        }
+        for i in whole..n { out[i] = std.f16.from_bits(std.bytes.load_u16_le(raw, i * 2)).to_f32() }
+        out
     } else {
         Vec.from_fn(n) { i => std.f64.from_bits(std.bytes.load_u64_le(raw, i * 8)).to_f32() }
     }
@@ -169,7 +181,14 @@ pub fn Tensor.to_f32(t: Tensor, data: [u8]) -> Vec<f32> fails { SafetensorsError
 
 pub fn Tensor.to_i8(t: Tensor, data: [u8]) -> Vec<i8> fails { SafetensorsError } {
     let raw = st_raw(data, t, "I8")?
-    [b.to_i8() for b in raw]
+    let n = raw.len()
+    let out: Vec<i8> = Vec.filled(n, 0)
+    let whole = n / 32 * 32
+    for i in 0..n / 32 {
+        std.simd.i8x32.store_slice(std.simd.i8x32.load(raw, i * 32), mut out, i * 32)
+    }
+    for i in whole..n { out[i] = raw[i].to_i8() }
+    out
 }
 
 /// I32 or I64; a negative value fails.

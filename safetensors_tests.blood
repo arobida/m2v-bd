@@ -101,3 +101,28 @@ test "an unused tensor of another dtype does not reject the file" {
     let .Some(u) = s.find("u") else { assert false; return }
     assert (try u.to_f32(f)).is_err()
 }
+
+test "whole blocks and the tail decode every element in order" {
+    let n: u64 = 37
+    let f32s: Vec<u8> = []
+    let f16s: Vec<u8> = []
+    let i8s: Vec<u8> = []
+    for i in 0..n {
+        f32s.push_u32_le((i.to_f32() - 18.5).to_bits())
+        // 0x3c00 is 1.0, and each step adds 1/1024.
+        f16s.push_u16_le((0x3c00 + i).to_u16())
+        i8s.push(((240 + i) % 256).to_u8())
+    }
+    let a = st_file(st_one("F32", "[37]", 0, 148), f32s)
+    let b = st_file(st_one("F16", "[37]", 0, 74), f16s)
+    let c = st_file(st_one("I8", "[37]", 0, 37), i8s)
+    let x = st_get(a)?.to_f32(a)?
+    let y = st_get(b)?.to_f32(b)?
+    let z = st_get(c)?.to_i8(c)?
+    assert x.len() == n && y.len() == n && z.len() == n
+    for i in 0..n {
+        assert x[i] == i.to_f32() - 18.5
+        assert y[i] == 1.0 + i.to_f32() / 1024.0
+        assert z[i].to_i64() == i.to_i64() - 16
+    }
+}
