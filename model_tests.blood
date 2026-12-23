@@ -155,9 +155,9 @@ test "bad files fail" {
     for i in 0..2 {
         try {
             if i == 0 {
-                let _ = StaticModel.from_bytes(junk, good, cfg)?
+                let _ = StaticModel.from_bytes(junk, good.clone(), cfg)?
             } else {
-                let _ = StaticModel.from_bytes(tok, junk, cfg)?
+                let _ = StaticModel.from_bytes(tok, std.slice.to_vec(junk), cfg)?
             }
             assert false
         } catch {

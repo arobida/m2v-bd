@@ -71,8 +71,11 @@ priv fn push_debug(mut out: str, row: Vec<f32>, pad: str) {
     out.push("$pad]")
 }
 
-/// Texts or rows a thread takes at a time.
-const CHUNK: u64 = 64
+/// Texts a thread takes at a time.
+const CHUNK: u64 = 8
+
+/// Texts whose output is held in memory at once.
+const BATCH: u64 = 1024
 
 priv fn json_row(row: Vec<f32>) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
@@ -89,35 +92,59 @@ priv fn json_row(row: Vec<f32>) -> std.bytes.Bytes {
     out
 }
 
-/// `rows` as `std.json.encode` writes them; that formats every number twice, to size its buffer first.
-pub fn json_text(rows: Vec<Vec<f32>>, single: bool) -> Vec<u8> needs { std.tasks.Tasks } {
-    let texts = std.tasks.par_map_dynamic(rows, CHUNK, json_row)
+priv fn debug_row(row: Vec<f32>, pad: str) -> std.bytes.Bytes {
+    let text: str = ""
+    push_debug(mut text, row, pad)
     let out = std.bytes.Bytes.new()
-    if !single { out.push_byte('[') }
-    for r in 0..texts.len() {
-        if r > 0 { out.push_byte(',') }
-        out.push_bytes(texts[r])
-    }
-    if !single { out.push_byte(']') }
-    std.bytes.Bytes.into_vec(move out)
+    out.push_str(text)
+    out
 }
 
-pub fn debug_text(rows: Vec<Vec<f32>>, single: bool) -> str {
-    let out: str = ""
-    if single {
-        push_debug(mut out, rows[0], "")
-    } else if rows.is_empty() {
-        out.push("[]")
-    } else {
-        out.push("[\n")
-        for row in rows {
-            push_debug(mut out, row, "    ")
-            out.push(",\n")
-        }
-        out.push("]")
+/// The output for the `BATCH` texts from `at`; all batches in order make the whole output, which
+/// is JSON or what Rust's `{:#?}` prints.
+pub fn batch_text(m: StaticModel, texts: [str], at: u64, single: bool, json: bool) -> std.bytes.Bytes needs { std.tasks.Tasks } {
+    let end = std.num.min(at + BATCH, texts.len())
+    let pad: str = if single { "" } else { "    " }
+    let rows = std.tasks.par_map_dynamic(texts[at..end], CHUNK) { text =>
+        let row = m.encode(text)
+        if json { json_row(row) } else { debug_row(row, pad) }
     }
-    out.push("\n")
+    let out = std.bytes.Bytes.new()
+    if !single && at == 0 { out.push_str(if json || texts.is_empty() { "[" } else { "[\n" }) }
+    for r in 0..rows.len() {
+        if json && at + r > 0 { out.push_byte(',') }
+        out.push_bytes(rows[r])
+        if !json && !single { out.push_str(",\n") }
+    }
+    if end == texts.len() {
+        if !single { out.push_byte(']') }
+        if !json { out.push_byte('\n') }
+    }
     out
+}
+
+/// Replaces `path` only once every batch is written.
+priv fn write_json(path: str, m: StaticModel, texts: [str], single: bool) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    // As `Fs.write`: a new file is private, a replaced one keeps its permissions.
+    let mode: u32 = 0o600
+    if std.sys.Fs.exists(path)? {
+        let old = std.sys.Fs.stat(path)?
+        if old.kind is .File { mode = old.mode.to_u32() & 0o777 }
+    }
+    let file = std.sys.AtomicFile.create(path, mode)?
+    try {
+        let at: u64 = 0
+        while at == 0 || at < texts.len() {
+            std.sys.AtomicFile.write_all(file, batch_text(m, texts, at, single, true))?
+            at += BATCH
+        }
+    } catch {
+        e => {
+            std.sys.AtomicFile.abort(move file)
+            fail e
+        }
+    }
+    std.sys.AtomicFile.commit_durable(move file, .Stable)?
 }
 
 priv fn run_encode(input: str, model: str, output: Option<str>, single: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { ModelError, std.sys.IoError, std.Malformed } {
@@ -128,11 +155,16 @@ priv fn run_encode(input: str, model: str, output: Option<str>, single: bool) ne
         std.sys.Fs.read(files.model)?,
         std.sys.Fs.read(files.config)?,
     )?
-    let rows = std.tasks.par_map_dynamic(texts, CHUNK) { text => m.encode(text) }
     if output is .Some(path) {
-        std.sys.Fs.write(path, json_text(rows, single))?
+        write_json(path, m, texts, single)?
     } else {
-        std.sys.Stdio.write_out(debug_text(rows, single))?
+        let out = std.io.StdoutWriter.new()
+        let at: u64 = 0
+        while at == 0 || at < texts.len() {
+            std.io.StdoutWriter.write_bytes(mut out, batch_text(m, texts, at, single, false))?
+            at += BATCH
+        }
+        std.io.StdoutWriter.finish(move out)?
     }
 }
 

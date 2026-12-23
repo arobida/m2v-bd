@@ -12,20 +12,39 @@ test "refuses bad usage" {
     for args in bad { assert (try parse_args(args)).is_err() }
 }
 
-test "prints vectors as Rust's pretty debug format" {
-    assert debug_text([[0.5, -1.0]], true) == "[\n    0.5,\n    -1.0,\n]\n"
-    assert debug_text([[0.5]], false) == "[\n    [\n        0.5,\n    ],\n]\n"
-    assert debug_text([], false) == "[]\n"
+priv fn all_batches(m: StaticModel, texts: [str], single: bool, json: bool) -> str needs { std.tasks.Tasks } fails { std.Malformed } {
+    let out: str = ""
+    let at: u64 = 0
+    while at == 0 || at < texts.len() {
+        out.push(std.text.from_utf8(std.bytes.Bytes.into_vec(batch_text(m, texts, at, single, json)))?)
+        at += BATCH
+    }
+    out
 }
 
-test "json_text writes what std.json does" {
+test "prints vectors as Rust's pretty debug format" {
+    let m = md_load([md_emb()], r#"{"normalize":false}"#)?
     provide { std.tasks.PoolTasks } {
-        let rows: Vec<Vec<f32>> = [[0.0, -0.0, 1.0, -65.61361, 0.1, 0.00000015], [], [std.f32.MAX, -std.f32.MAX, -0.0000011754944, 1.0 / 0.0, 0.0 / 0.0, 16777216.0]]
-        assert std.text.from_utf8(json_text(rows, false))? == std.json.encode(rows)
-        assert std.text.from_utf8(json_text([rows[0].clone()], true))? == std.json.encode(rows[0])
-        let many: Vec<Vec<f32>> = Vec.from_fn(1000) { i => [i.to_f32(), 0.5] }
-        assert std.text.from_utf8(json_text(many, false))? == std.json.encode(many)
-        let none: Vec<Vec<f32>> = []
-        assert std.text.from_utf8(json_text(none, false))? == "[]"
+        assert all_batches(m, ["a"], true, false)? == "[\n    3.0,\n    4.0,\n]\n"
+        assert all_batches(m, ["a", "b"], false, false)? == "[\n    [\n        3.0,\n        4.0,\n    ],\n    [\n        1.0,\n        0.0,\n    ],\n]\n"
+        assert all_batches(m, [], false, false)? == "[]\n"
     }
+}
+
+test "batches join into the JSON std.json writes" {
+    let m = md_load([md_emb()], r#"{"normalize":false}"#)?
+    let words: [str; 3] = ["a", "b", "c"]
+    provide { std.tasks.PoolTasks } {
+        for n in [0u64, 1, BATCH - 1, BATCH, BATCH + 1, 2 * BATCH + 5] {
+            let texts: Vec<str> = Vec.from_fn(n) { i => words[i % 3].clone() }
+            let rows = [m.encode(text) for text in texts]
+            assert all_batches(m, texts, false, true)? == std.json.encode(rows)
+        }
+        assert all_batches(m, ["a"], true, true)? == "[3.0,4.0]"
+    }
+}
+
+test "json_row writes what std.json does" {
+    let rows: Vec<Vec<f32>> = [[0.0, -0.0, 1.0, -65.61361, 0.1, 0.00000015], [], [std.f32.MAX, -std.f32.MAX, -0.0000011754944, 1.0 / 0.0, 0.0 / 0.0, 16777216.0]]
+    for row in rows { assert std.text.from_utf8(std.bytes.Bytes.into_vec(json_row(row)))? == std.json.encode(row) }
 }

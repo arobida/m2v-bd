@@ -6,16 +6,18 @@ const DEFAULT_MAX_LENGTH: u64 = 512
 /// Rust sums int8 rows in i32 and widens to f32 at least this often.
 const INT_CHUNK: u64 = 16777215
 
-pub enum Embeddings {
-    F32(Vec<f32>),
-    I8(Vec<i8>),
-}
+@derive(Copy)
+priv enum RowType { F32, F16, I8 }
 
 /// A dense Model2Vec model. Built only by `from_bytes`, which checks that no
 /// token id can reach outside `embeddings`.
 pub struct StaticModel {
     priv tokenizer: Tokenizer,
-    priv embeddings: Embeddings,
+    /// The whole `model.safetensors`; rows are decoded as they are used, so there is no second copy.
+    priv file: Vec<u8>,
+    /// Where the embeddings start in `file`.
+    priv begin: u64,
+    priv dtype: RowType,
     priv dim: u64,
     priv weights: Option<Vec<f32>>,
     priv mapping: Option<Vec<u64>>,
@@ -64,7 +66,7 @@ priv fn model_config(config: [u8]) -> ModelConfig fails { ModelError, std.json.B
     ModelConfig { normalize, max_length }
 }
 
-priv fn model_load(move tokenizer: Tokenizer, model: [u8], config: ModelConfig) -> StaticModel fails { ModelError, SafetensorsError } {
+priv fn model_load(move tokenizer: Tokenizer, move model: Vec<u8>, config: ModelConfig) -> StaticModel fails { ModelError, SafetensorsError } {
     let file = SafeTensors.parse(model)?
     let found = file.find("embeddings")
     if found is .None { found = file.find("0") }
@@ -76,10 +78,12 @@ priv fn model_load(move tokenizer: Tokenizer, model: [u8], config: ModelConfig) 
     if dim == 0 { fail model_error("embedding dimension must be greater than 0") }
 
     // `SafeTensors.parse` guarantees the data holds exactly rows * dim elements.
-    let embeddings = if tensor.dtype == "F32" || tensor.dtype == "F16" {
-        Embeddings.F32(tensor.to_f32(model)?)
+    let dtype = if tensor.dtype == "F32" {
+        RowType.F32
+    } else if tensor.dtype == "F16" {
+        RowType.F16
     } else if tensor.dtype == "I8" {
-        Embeddings.I8(tensor.to_i8(model)?)
+        RowType.I8
     } else {
         fail model_error("unsupported tensor dtype: ${tensor.dtype}")
     }
@@ -106,7 +110,9 @@ priv fn model_load(move tokenizer: Tokenizer, model: [u8], config: ModelConfig) 
 
     StaticModel {
         tokenizer,
-        embeddings,
+        begin: tensor.begin,
+        dtype,
+        file: model,
         dim,
         weights,
         mapping,
@@ -116,10 +122,10 @@ priv fn model_load(move tokenizer: Tokenizer, model: [u8], config: ModelConfig) 
 }
 
 /// Loads a model from the bytes of `tokenizer.json`, `model.safetensors` and `config.json`.
-pub fn StaticModel.from_bytes(tokenizer: [u8], model: [u8], config: [u8]) -> StaticModel fails { ModelError } {
+pub fn StaticModel.from_bytes(tokenizer: [u8], move model: Vec<u8>, config: [u8]) -> StaticModel fails { ModelError } {
     try {
         let cfg = model_config(config)?
-        model_load(Tokenizer.from_json(tokenizer)?, model, cfg)?
+        model_load(Tokenizer.from_json(tokenizer)?, move model, cfg)?
     } catch {
         BadTokenizer { message } => fail model_error(message),
         SafetensorsError { message } => fail model_error("invalid model.safetensors: $message"),
@@ -128,9 +134,35 @@ pub fn StaticModel.from_bytes(tokenizer: [u8], model: [u8], config: [u8]) -> Sta
     }
 }
 
-priv fn model_row(m: StaticModel, tok: u64) -> u64 {
-    if m.mapping is .Some(map) && tok < map.len() { return map[tok] }
-    tok
+/// The bytes of the row `tok` uses.
+priv fn model_row(m: StaticModel, tok: u64) -> [u8] from { m } {
+    let row = if m.mapping is .Some(map) && tok < map.len() { map[tok] } else { tok }
+    let size = m.dim * match m.dtype { .F32 => 4, .F16 => 2, .I8 => 1 }
+    let at = m.begin + row * size
+    m.file[at..at + size]
+}
+
+/// Adds `row`, times `scale`, to `sum`.
+priv fn add_scaled(mut sum: [f32], dtype: RowType, row: [u8], scale: f32) {
+    let n = sum.len()
+    let whole = match dtype { .I8 => 0, _ => n / 8 * 8 }
+    let by = std.simd.f32x8.splat(scale)
+    for i in 0..whole / 8 {
+        let x = match dtype {
+            .F32 => std.simd.f32x8.load(row, i * 32),
+            _ => std.simd.f16x8.to_f32(std.simd.f16x8.load(row, i * 16)),
+        }
+        let to = std.simd.f32x8.add(std.simd.f32x8.load_slice(sum, i * 8), std.simd.f32x8.mul(x, by))
+        std.simd.f32x8.store_slice(to, mut sum, i * 8)
+    }
+    for j in whole..n {
+        let x = match dtype {
+            .F32 => std.f32.from_bits(std.bytes.load_u32_le(row, j * 4)),
+            .F16 => std.f16.from_bits(std.bytes.load_u16_le(row, j * 2)).to_f32(),
+            .I8 => row[j].to_i8().to_f32(),
+        }
+        sum[j] += x * scale
+    }
 }
 
 priv fn model_weight(m: StaticModel, tok: u64) -> f32 {
@@ -142,40 +174,23 @@ priv fn model_weight(m: StaticModel, tok: u64) -> f32 {
 priv fn model_pool(m: StaticModel, ids: [u32]) -> Vec<f32> {
     let dim = m.dim
     let sum: Vec<f32> = Vec.filled(dim, 0.0)
-    match m.embeddings {
-        .F32(table) => {
-            for id in ids {
-                let tok = id.to_u64()
-                let at = model_row(m, tok) * dim
-                let row: [f32] = table[at..at + dim]
-                let scale = model_weight(m, tok)
-                for j in 0..dim { sum[j] += row[j] * scale }
-            }
-        },
-        .I8(table) => {
-            if m.weights is .Some(_) {
-                for id in ids {
-                    let tok = id.to_u64()
-                    let at = model_row(m, tok) * dim
-                    let row: [i8] = table[at..at + dim]
-                    let scale = model_weight(m, tok)
-                    for j in 0..dim { sum[j] += row[j].to_f32() * scale }
-                }
-            } else {
-                let acc: Vec<i32> = Vec.filled(dim, 0)
-                for i in 0..ids.len() {
-                    let at = model_row(m, ids[i].to_u64()) * dim
-                    let row: [i8] = table[at..at + dim]
-                    for j in 0..dim { acc[j] += row[j].to_i32() }
-                    if (i + 1) % INT_CHUNK == 0 || i + 1 == ids.len() {
-                        for j in 0..dim {
-                            sum[j] += acc[j].to_f32()
-                            acc[j] = 0
-                        }
-                    }
+    if m.dtype is .I8 && m.weights is .None {
+        let acc: Vec<i32> = Vec.filled(dim, 0)
+        for i in 0..ids.len() {
+            let row = model_row(m, ids[i].to_u64())
+            for j in 0..dim { acc[j] += row[j].to_i8().to_i32() }
+            if (i + 1) % INT_CHUNK == 0 || i + 1 == ids.len() {
+                for j in 0..dim {
+                    sum[j] += acc[j].to_f32()
+                    acc[j] = 0
                 }
             }
-        },
+        }
+    } else {
+        for id in ids {
+            let tok = id.to_u64()
+            add_scaled(mut sum, m.dtype, model_row(m, tok), model_weight(m, tok))
+        }
     }
 
     let denom = std.num.max(ids.len(), 1).to_f32()
