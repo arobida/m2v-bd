@@ -5,6 +5,8 @@ namespace m2v_bd
 
 struct Unigram {
     steps: Vec<Step>
+    /// Whitespace separates words that Metaspace then handles one by one.
+    whitespace_split: bool
     metaspace: u32
     /// Metaspace `split`: each replacement character starts a piece encoded on its own.
     split: bool
@@ -253,7 +255,8 @@ fn unigram_step(norm: std.json.Cursor) -> Step fails { std.json.Bad, BadTokenize
 /// The vocab, the unk id and the rest of a Unigram model.
 fn parse_unigram(root: std.json.Cursor, model: std.json.Cursor) -> (VocabTable, u32, Model) fails { std.json.Bad, BadTokenizer, std.Malformed } {
     let norm = json_required(root, "normalizer")?
-    let (metaspace, split) = metaspace_config(json_required(root, "pre_tokenizer")?)?
+    let (whitespace_split, pre) = unigram_pre_tokenizer(json_required(root, "pre_tokenizer")?)?
+    let (metaspace, split) = metaspace_config(pre)?
     let steps: Vec<Step> = []
     push_steps(norm, mut steps)?
     let berts: u64 = 0
@@ -270,7 +273,19 @@ fn parse_unigram(root: std.json.Cursor, model: std.json.Cursor) -> (VocabTable, 
     let byte_fallback = false
     if json_field(model, "byte_fallback")? is .Some(c) { byte_fallback = c.as_bool()? }
     let byte_ids: Option<Vec<Option<u32>>> = if byte_fallback { .Some(byte_piece_ids(vocab)) } else { .None }
-    (vocab, unk_id, .Unigram(Unigram { steps, metaspace, split, scores, unk_score: lowest - 10.0, byte_ids }))
+    (vocab, unk_id, .Unigram(Unigram { steps, whitespace_split, metaspace, split, scores, unk_score: lowest - 10.0, byte_ids }))
+}
+
+/// Whether WhitespaceSplit comes first, and the last pre-tokenizer: `pre` itself unless it is a Sequence.
+fn unigram_pre_tokenizer(pre: std.json.Cursor) -> (bool, std.json.Cursor) fails { std.json.Bad, BadTokenizer } {
+    if json_required(pre, "type")?.as_str()? != "Sequence" { return (false, pre) }
+    let list = json_required(pre, "pretokenizers")?
+    let items = list
+    let count: u64 = 0
+    while items.next_elem()? is .Some(_) { count += 1 }
+    if count == 1 { return (false, list.index(0)?) }
+    if count == 2 && json_required(list.index(0)?, "type")?.as_str()? == "WhitespaceSplit" { return (true, list.index(1)?) }
+    fail unsupported("pre_tokenizer Sequence is not (WhitespaceSplit +) Metaspace")
 }
 
 /// The replacement character and `split` (on by default) of a Metaspace that always prepends.
@@ -336,10 +351,26 @@ fn apply_step(step: Step, chars: [u32]) -> Vec<u32> {
     }
 }
 
-/// Normalize, apply Metaspace and run the model on a span with no added tokens.
+/// Normalize, pre-tokenize and run the model on a span with no added tokens.
 fn unigram_span(t: Tokenizer, u: Unigram, span: str, mut out: Vec<u32>) {
     let chars = str_chars(span)
     for step in u.steps { chars = apply_step(step, chars) }
+    if !u.whitespace_split {
+        metaspace_span(t, u, chars, mut out)
+        return
+    }
+    let start: u64 = 0
+    for i in 0..chars.len() {
+        if ucd_is_whitespace(chars[i]) {
+            metaspace_span(t, u, chars[start..i], mut out)
+            start = i + 1
+        }
+    }
+    metaspace_span(t, u, chars[start..chars.len()], mut out)
+}
+
+/// Apply Metaspace and run the model.
+fn metaspace_span(t: Tokenizer, u: Unigram, chars: [u32], mut out: Vec<u32>) {
     if chars.is_empty() { return }
     let text = ""
     if chars[0] != u.metaspace && chars[0] != ' ' { text.push_scalar(u.metaspace) }

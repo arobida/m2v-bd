@@ -53,6 +53,8 @@ fn table_longest(t: VocabTable, s: [u8], at: u64) -> Option<(u32, u64)> {
 pub struct Tokenizer {
     vocab: VocabTable
     added: VocabTable
+    /// Ids of the added tokens that swallow the whitespace before them.
+    lstrip: Vec<u32>
     unk_id: u32
     median_token_length: u64
     bound: u64
@@ -196,6 +198,7 @@ fn parse_tokenizer(bytes: [u8]) -> Tokenizer fails { std.json.Bad, BadTokenizer,
     // Added token ids follow `AddedVocabulary::add_tokens` in the tokenizers crate.
     let added_entries: Vec<VocabEntry> = []
     let max_added: Option<u64> = .None
+    let lstrip_ids: Vec<u32> = []
     if json_field(root, "added_tokens")? is .Some(list) {
         let items = list
         while items.next_elem()? is .Some(item) {
@@ -204,8 +207,8 @@ fn parse_tokenizer(bytes: [u8]) -> Tokenizer fails { std.json.Bad, BadTokenizer,
             let lstrip = json_required(item, "lstrip")?.as_bool()?
             let rstrip = json_required(item, "rstrip")?.as_bool()?
             let normalized = json_required(item, "normalized")?.as_bool()?
-            if key.is_empty() || normalized || single_word || lstrip || rstrip {
-                fail unsupported("added token that is empty or uses normalized/single_word/lstrip/rstrip")
+            if key.is_empty() || normalized || single_word || rstrip {
+                fail unsupported("added token that is empty or uses normalized/single_word/rstrip")
             }
             let id = vocab_size
             if table_get(vocab, key) is .Some(known) {
@@ -217,6 +220,7 @@ fn parse_tokenizer(bytes: [u8]) -> Tokenizer fails { std.json.Bad, BadTokenizer,
             }
             max_added = .Some(std.num.max(max_added ?? 0, id))
             bound = std.num.max(bound, id + 1)
+            if lstrip { lstrip_ids.push(id.to_u32()) }
             added_entries.push(VocabEntry { key, id: id.to_u32() })
         }
     }
@@ -234,7 +238,7 @@ fn parse_tokenizer(bytes: [u8]) -> Tokenizer fails { std.json.Bad, BadTokenizer,
         (lengths[mid - 1] + lengths[mid]) / 2
     }
 
-    Tokenizer { vocab, added, unk_id, median_token_length, bound, model }
+    Tokenizer { vocab, added, lstrip: lstrip_ids, unk_id, median_token_length, bound, model }
 }
 
 /// Reads a `tokenizer.json`: BertNormalizer + BertPreTokenizer (+ FixedLength) +
@@ -387,6 +391,15 @@ fn encode_span(t: Tokenizer, span: str, mut out: Vec<u32>) {
     }
 }
 
+/// Byte length of `s` without its trailing whitespace.
+fn trimmed_len(s: str) -> u64 {
+    let end: u64 = 0
+    for (at, c) in s.char_indices() {
+        if !ucd_is_whitespace(c) { end = at + std.text.scalar_len(s.byte(at)) }
+    }
+    end
+}
+
 /// Added tokens are matched leftmost-longest on the raw text, before normalization.
 fn encode(t: Tokenizer, text: str) -> Vec<u32> {
     let out: Vec<u32> = []
@@ -395,7 +408,8 @@ fn encode(t: Tokenizer, text: str) -> Vec<u32> {
     while i < text.len() {
         // A UTF-8 key cannot match starting at a continuation byte.
         if table_longest(t.added, text, i) is .Some((id, n)) {
-            encode_span(t, text[start..i], mut out)
+            let end = if t.lstrip.contains(id) { start + trimmed_len(text[start..i]) } else { i }
+            encode_span(t, text[start..end], mut out)
             out.push(id)
             i += n
             start = i

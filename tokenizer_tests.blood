@@ -147,6 +147,29 @@ test "metaspace split keeps pieces from crossing a word start" {
     }
 }
 
+test "sequence pre-tokenizers" {
+    let words = "{\"type\":\"Sequence\",\"pretokenizers\":[{\"type\":\"WhitespaceSplit\"},$META]}"
+    let lower = r#"{"type":"Replace","pattern":{"String":"!"},"content":" ! "}"#
+    let t = Tokenizer.from_json(unigram_json(lower, words, PIECES))?
+    // Whitespace of any kind separates words and never becomes "▁" on its own.
+    check_ids(t, "  a \t\u{3000}ab\n", .None, [5, 5, 3])
+    check_ids(t, " \t ", .None, [])
+    let single = Tokenizer.from_json(unigram_json(lower, "{\"type\":\"Sequence\",\"pretokenizers\":[$META]}", PIECES))?
+    check_ids(single, "a  a", .None, [5, 1, 5])
+    let swapped = "{\"type\":\"Sequence\",\"pretokenizers\":[$META,{\"type\":\"WhitespaceSplit\"}]}"
+    assert refusal(unigram_json(lower, swapped, PIECES)) == "unsupported tokenizer: pre_tokenizer Sequence is not (WhitespaceSplit +) Metaspace"
+}
+
+test "lstrip added token swallows the whitespace before it" {
+    let flags = r#""single_word":false,"rstrip":false,"normalized":false"#
+    let added = "\"added_tokens\":[{\"content\":\"xy\",\"lstrip\":true,$flags},{\"content\":\"cd\",\"lstrip\":false,$flags}]"
+    let plain = std.text.from_utf8(unigram_json(r#"{"type":"Replace","pattern":{"String":"!"},"content":"!"}"#, META, PIECES))?
+    let t = Tokenizer.from_json(std.bytes.of_str(plain.replace(r#""added_tokens":[]"#, added)))?
+    check_ids(t, "a \u{3000} xy", .None, [5, 7])
+    check_ids(t, "a cd", .None, [5, 1, 10])
+    check_ids(t, "  xy xy", .None, [7, 7])
+}
+
 test "unigram byte fallback spells an unknown run, repeated pieces keep the last id" {
     let t = Tokenizer.from_json(unigram_json(STEPS, META, r#""unk_id":0,"byte_fallback":true,"vocab":[["<unk>",0],["▁",-1],["<0x71>",-1],["<0x72>",-1],["a",-1],["a",-1]]"#))?
     check_ids(t, "qra", .None, [1, 2, 3, 5])
