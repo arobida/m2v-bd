@@ -118,6 +118,8 @@ test "unigram picks the best path, keeps the first on a tie and fuses unknowns" 
     check_ids(t, "ab cd", .None, [5, 3, 1, 10])
     // Unknown "qqq" is one unk, which `tokenize` drops.
     check_ids(t, "qqqa", .None, [1, 2])
+    // Unknown characters of 2, 3 and 4 bytes, including a zero-width combining mark.
+    check_ids(t, "́語🙂ab", .None, [1, 4])
     // Equal scores: the earlier start found it first.
     let tie = Tokenizer.from_json(unigram_json(STEPS, META, r#""unk_id":0,"vocab":[["<unk>",0],["▁",-1],["a",-1],["▁a",-2]]"#))?
     check_ids(tie, "a", .None, [3])

@@ -42,22 +42,12 @@ priv fn match_local_layout(config_base: str, model_base: str, config_file: str) 
     }
 }
 
-// The folder above `folder`: "" for a bare name, `.None` for a root, as in Rust's `Path::parent`.
-priv fn parent_folder(folder: str) -> Option<str> {
-    let end: u64 = folder.len()
-    while end > 1 && folder.byte(end - 1) == '/' { end -= 1 }
-    if end == 0 || (end == 1 && folder.byte(0) == '/') { return .None }
-    while end > 0 && folder.byte(end - 1) != '/' { end -= 1 }
-    while end > 1 && folder.byte(end - 1) == '/' { end -= 1 }
-    .Some(folder[0..end].clone())
-}
-
 priv fn resolve_local_model_files(folder: str) -> ModelFiles needs { std.sys.Fs } fails { ModelError } {
     let sub = std.path.join(folder, "0_StaticEmbedding")
     if match_local_layout(folder, folder, "config.json") is .Some(files) { return files.clone() }
     if match_local_layout(folder, folder, "config_sentence_transformers.json") is .Some(files) { return files.clone() }
     if match_local_layout(folder, sub, "config_sentence_transformers.json") is .Some(files) { return files.clone() }
-    if parent_folder(folder) is .Some(parent) {
+    if (try std.path.parent(folder)).ok() is .Some(parent) {
         if match_local_layout(parent, folder, "config_sentence_transformers.json") is .Some(files) { return files.clone() }
     }
     fail ModelError {
@@ -73,8 +63,7 @@ priv fn valid_repo_id(id: str) -> bool {
         if part.len() == 0 || part.starts_with("-") || part.starts_with(".") || part.contains("..") { return false }
         for i in 0..part.len() {
             let c = part.byte(i)
-            let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.'
-            if !ok { return false }
+            if !(std.text.is_ascii_alnum(c) || c == '-' || c == '_' || c == '.') { return false }
         }
     }
     true
@@ -88,15 +77,12 @@ priv fn cache_folder_name(id: str) -> str {
         let c = id.byte(i)
         if c == '/' {
             name.push("+")
-        } else if c >= 'A' && c <= 'Z' {
-            name.push("~")
-            let lower: str = std.text.ascii_lower_str(id[i..i + 1].clone())
-            name.push(lower)
         } else {
+            if std.text.is_ascii_upper(c) { name.push("~") }
             name.push(id[i..i + 1])
         }
     }
-    name
+    std.text.ascii_lower_str(name)
 }
 
 priv fn cache_root() -> str needs { std.sys.Env } fails { ModelError } {

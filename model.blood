@@ -29,35 +29,33 @@ priv struct ModelConfig {
     max_length: Option<u64>,
 }
 
-priv fn model_fail<T>(move message: str) -> T fails { ModelError } {
-    fail ModelError { message }
-}
+priv fn model_error(move message: str) -> ModelError { ModelError { message } }
 
 /// As `serde_json::Value`: a repeated key keeps its last value, and a config
 /// that is not an object has no keys.
 priv fn model_config(config: [u8]) -> ModelConfig fails { ModelError, std.json.Bad } {
-    if !std.bytes.is_valid_utf8(config) { model_fail<()>("failed to parse config.json: not UTF-8")? }
+    if !std.bytes.is_valid_utf8(config) { fail model_error("failed to parse config.json: not UTF-8") }
     let whole = std.json.Cursor.new(config)
     whole.skip_value()?
-    if !whole.at_end() { model_fail<()>("failed to parse config.json: trailing data")? }
+    if !whole.at_end() { fail model_error("failed to parse config.json: trailing data") }
 
     let normalize = true
     let max_length: Option<u64> = .Some(DEFAULT_MAX_LENGTH)
     let root = std.json.Cursor.new(config)
-    if root.kind()? == std.json.Kind.Object {
+    if root.kind()? == .Object {
         while root.next_field()? is .Some(f) {
             let key = f.key_str()?
             if key == "normalize" {
                 normalize = true
-                if f.value.kind()? == std.json.Kind.Bool { normalize = f.value.as_bool()? }
+                if f.value.kind()? == .Bool { normalize = f.value.as_bool()? }
             } else if key == "max_length" {
-                if f.value.kind()? == std.json.Kind.Null {
+                if f.value.kind()? == .Null {
                     max_length = .None
                 } else {
                     try {
                         max_length = .Some(f.value.as_u64()?)
                     } catch {
-                        std.json.Bad { .. } => model_fail<()>("invalid max_length in config.json")?,
+                        std.json.Bad { .. } => fail model_error("invalid max_length in config.json"),
                     }
                 }
             }
@@ -71,11 +69,11 @@ priv fn model_load(move tokenizer: Tokenizer, model: [u8], config: ModelConfig) 
     let found = file.find("embeddings")
     if found is .None { found = file.find("0") }
     if found is .None { found = file.find("embedding.weight") }
-    let .Some(tensor) = found else { fail ModelError { message: "embeddings tensor not found" } }
-    if tensor.shape.len() != 2 { model_fail<()>("embedding tensor is not 2-D")? }
+    let .Some(tensor) = found else { fail model_error("embeddings tensor not found") }
+    if tensor.shape.len() != 2 { fail model_error("embedding tensor is not 2-D") }
     let rows = tensor.shape[0]
     let dim = tensor.shape[1]
-    if dim == 0 { model_fail<()>("embedding dimension must be greater than 0")? }
+    if dim == 0 { fail model_error("embedding dimension must be greater than 0") }
 
     // `SafeTensors.parse` guarantees the data holds exactly rows * dim elements.
     let embeddings = if tensor.dtype == "F32" || tensor.dtype == "F16" {
@@ -83,7 +81,7 @@ priv fn model_load(move tokenizer: Tokenizer, model: [u8], config: ModelConfig) 
     } else if tensor.dtype == "I8" {
         Embeddings.I8(tensor.to_i8(model)?)
     } else {
-        model_fail("unsupported tensor dtype: ${tensor.dtype}")?
+        fail model_error("unsupported tensor dtype: ${tensor.dtype}")
     }
 
     let weights: Option<Vec<f32>> = .None
@@ -97,13 +95,13 @@ priv fn model_load(move tokenizer: Tokenizer, model: [u8], config: ModelConfig) 
         mapped = m.len()
         for tok in 0..std.num.min(mapped, tokens) {
             if m[tok] >= rows {
-                model_fail<()>("token_mapping maps token $tok to row ${m[tok]}, but embeddings has $rows rows")?
+                fail model_error("token_mapping maps token $tok to row ${m[tok]}, but embeddings has $rows rows")
             }
         }
     }
     // Tokens past the mapping (all of them without one) use their own id as the row.
     if mapped < tokens && tokens > rows {
-        model_fail<()>("embeddings has $rows rows and token_mapping $mapped entries, but the tokenizer has $tokens tokens")?
+        fail model_error("embeddings has $rows rows and token_mapping $mapped entries, but the tokenizer has $tokens tokens")
     }
 
     StaticModel {
@@ -123,32 +121,27 @@ pub fn StaticModel.from_bytes(tokenizer: [u8], model: [u8], config: [u8]) -> Sta
         let cfg = model_config(config)?
         model_load(Tokenizer.from_json(tokenizer)?, model, cfg)?
     } catch {
-        ModelError { message } => fail ModelError { message },
-        BadTokenizer { message } => fail ModelError { message },
-        SafetensorsError { message } => fail ModelError { message: "invalid model.safetensors: $message" },
-        std.json.Bad { .. } => fail ModelError { message: "failed to parse config.json" },
+        BadTokenizer { message } => fail model_error(message),
+        SafetensorsError { message } => fail model_error("invalid model.safetensors: $message"),
+        std.json.Bad { .. } => fail model_error("failed to parse config.json"),
+        e => fail e,
     }
 }
 
 priv fn model_row(m: StaticModel, tok: u64) -> u64 {
-    if m.mapping is .Some(map) {
-        if tok < map.len() { return map[tok] }
-    }
+    if m.mapping is .Some(map) && tok < map.len() { return map[tok] }
     tok
 }
 
 priv fn model_weight(m: StaticModel, tok: u64) -> f32 {
-    if m.weights is .Some(w) {
-        if tok < w.len() { return w[tok] }
-    }
+    if m.weights is .Some(w) && tok < w.len() { return w[tok] }
     1.0
 }
 
 /// The mean of the rows of `ids`, L2-normalized if the model says so.
 priv fn model_pool(m: StaticModel, ids: [u32]) -> Vec<f32> {
     let dim = m.dim
-    let sum = Vec.with_capacity<f32>(dim)
-    for _ in 0..dim { sum.push(0.0) }
+    let sum: Vec<f32> = Vec.filled(dim, 0.0)
     match m.embeddings {
         .F32(table) => {
             for id in ids {
@@ -169,8 +162,7 @@ priv fn model_pool(m: StaticModel, ids: [u32]) -> Vec<f32> {
                     for j in 0..dim { sum[j] += row[j].to_f32() * scale }
                 }
             } else {
-                let acc = Vec.with_capacity<i32>(dim)
-                for _ in 0..dim { acc.push(0) }
+                let acc: Vec<i32> = Vec.filled(dim, 0)
                 for i in 0..ids.len() {
                     let at = model_row(m, ids[i].to_u64()) * dim
                     let row: [i8] = table[at..at + dim]

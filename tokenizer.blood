@@ -10,79 +10,67 @@ fn malformed(what: str) -> BadTokenizer { BadTokenizer { message: "malformed tok
 fn unsupported(what: str) -> BadTokenizer { BadTokenizer { message: "unsupported tokenizer: ${what}" } }
 
 struct VocabEntry {
-    key: Vec<u8>
+    key: str
     id: u32
-    seq: u64
 }
 
-/// Entries sorted by key bytes. Binary search instead of a hash map: keys are untrusted.
+/// Distinct entries sorted by key bytes. Binary search instead of a hash map: keys are untrusted.
 struct VocabTable {
     entries: Vec<VocabEntry>
     max_len: u64
 }
 
+/// A duplicated key keeps its last value.
 fn table_new(move entries: Vec<VocabEntry>) -> VocabTable {
-    entries.sort_by { a, b =>
-        match std.bytes.cmp(a.key, b.key) {
-            std.Ordering.Equal => a.seq.cmp(b.seq),
-            other => other,
-        }
-    }
+    // The sort is stable and `dedup_by` keeps the first of a run, so start from the back.
+    entries.reverse()
+    entries.sort_by { a, b => std.text.cmp(a.key, b.key) }
+    entries.dedup_by { a, b => a.key == b.key }
     let max_len: u64 = 0
     for e in entries { max_len = std.num.max(max_len, e.key.len()) }
     VocabTable { entries, max_len }
 }
 
-/// The id of `key`; a duplicated JSON key keeps its last value.
 fn table_get(t: VocabTable, key: [u8]) -> Option<u32> {
-    let lo: u64 = 0
-    let hi: u64 = t.entries.len()
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2
-        match std.bytes.cmp(t.entries[mid].key, key) {
-            std.Ordering.Greater => { hi = mid },
-            _ => { lo = mid + 1 },
-        }
-    }
-    if lo > 0 && std.bytes.cmp(t.entries[lo - 1].key, key) == std.Ordering.Equal {
-        Option.Some(t.entries[lo - 1].id)
-    } else {
-        Option.None
+    try {
+        let i = t.entries.view_of().binary_search_by { e => std.bytes.cmp(e.key, key) }?
+        .Some(t.entries[i].id)
+    } catch {
+        NotFound {} => .None
     }
 }
 
-/// The longest non-empty key starting at `at` and ending at or before `end`, with its length.
-fn table_longest(t: VocabTable, s: [u8], at: u64, end: u64) -> Option<(u32, u64)> {
-    let n = std.num.min(t.max_len, end - at)
+/// The longest non-empty key starting at `at`, with its length.
+fn table_longest(t: VocabTable, s: [u8], at: u64) -> Option<(u32, u64)> {
+    let n = std.num.min(t.max_len, s.len() - at)
     while n > 0 {
-        if table_get(t, s[at..at + n]) is .Some(id) { return Option.Some((id, n)) }
+        if table_get(t, s[at..at + n]) is .Some(id) { return .Some((id, n)) }
         n -= 1
     }
-    Option.None
+    .None
 }
 
 pub struct Tokenizer {
-    first: VocabTable
-    cont: VocabTable
+    vocab: VocabTable
     added: VocabTable
     unk_id: u32
-    max_word_chars: u64
-    clean_text: bool
-    handle_chinese_chars: bool
-    strip_accents: bool
-    lowercase: bool
-    /// 0 when the pipeline has no FixedLength step.
-    fixed_length: u64
     median_token_length: u64
     bound: u64
-    /// Unigram only from here on; `first` then holds the pieces.
-    unigram: bool
-    steps: Vec<Step>
-    metaspace: u32
-    scores: Vec<f64>
-    unk_score: f64
-    byte_fallback: bool
-    byte_ids: Vec<u32>
+    model: Model
+}
+
+enum Model {
+    WordPiece(WordPiece),
+    Unigram(Unigram),
+}
+
+struct WordPiece {
+    bert: BertFlags
+    /// Continuation pieces, without their prefix.
+    cont: VocabTable
+    max_word_chars: u64
+    /// Chunk length of the FixedLength step, if the pipeline has one.
+    fixed_length: Option<u64>
 }
 
 // --- tokenizer.json ----------------------------------------------------------
@@ -92,54 +80,35 @@ fn json_field(object: std.json.Cursor, key: str) -> Option<std.json.Cursor> fail
     let c = object
     let seen: u64 = 0
     while c.next_field()? is .Some(f) {
-        // An escaped key could spell `key`; refuse instead of silently ignoring it.
-        if std.bytes.find_byte(f.key_raw, 0, f.key_raw.len(), '\\') < f.key_raw.len() { fail unsupported("escaped JSON field name") }
-        if std.bytes.eq(f.key_raw, key) { seen += 1 }
+        if f.key_eq(key) { seen += 1 }
     }
     if seen > 1 { fail malformed("duplicate field `${key}`") }
     object.get_field(key)?
 }
 
-fn json_is_null(c: std.json.Cursor) -> bool {
-    try { c.as_null()?; true } catch { std.json.Bad { .. } => false }
-}
-
 /// Like `json_field`, with `null` read as absent.
 fn json_opt(object: std.json.Cursor, key: str) -> Option<std.json.Cursor> fails { std.json.Bad, BadTokenizer } {
-    if json_field(object, key)? is .Some(c) {
-        if !json_is_null(c) { return Option.Some(c) }
-    }
-    Option.None
+    if json_field(object, key)? is .Some(c) && c.kind()? != std.json.Kind.Null { return .Some(c) }
+    .None
 }
 
 fn json_required(object: std.json.Cursor, key: str) -> std.json.Cursor fails { std.json.Bad, BadTokenizer } {
-    if json_opt(object, key)? is .Some(c) { return c }
-    fail unsupported("missing `${key}`")
+    let .Some(c) = json_opt(object, key)? else { fail unsupported("missing `${key}`") }
+    c
 }
 
 fn json_u32(c: std.json.Cursor) -> u32 fails { std.json.Bad, BadTokenizer } {
     let n = c.as_u64()?
-    if n > 4294967295 { fail malformed("token id does not fit in u32") }
+    if n > std.u32.MAX.to_u64() { fail malformed("token id does not fit in u32") }
     n.to_u32()
 }
 
-/// A raw (still escaped) object key, decoded.
-fn json_key(raw: [u8]) -> Vec<u8> fails { std.json.Bad } {
-    if std.bytes.find_byte(raw, 0, raw.len(), '\\') == raw.len() { return raw.to_vec() }
-    let quoted = std.bytes.Bytes.with_capacity(raw.len() + 2)
-    quoted.push_byte('"')
-    quoted.push_bytes(raw)
-    quoted.push_byte('"')
-    let key = std.json.Cursor.new(quoted).as_str()?
-    std.bytes.of_str(key)
-}
-
-/// `Some(n)` for BertPreTokenizer (n = 0) or BertPreTokenizer then FixedLength(n).
-/// Every nested entry is type-checked first, as serde does.
-fn pre_tokenizer_length(p: std.json.Cursor) -> Option<u64> fails { std.json.Bad, BadTokenizer } {
+/// The FixedLength chunk size (`.Some(.None)` without one) of a BertPreTokenizer pipeline;
+/// `.None` for any other. Every nested entry is type-checked first, as serde does.
+fn pre_tokenizer_length(p: std.json.Cursor) -> Option<Option<u64>> fails { std.json.Bad, BadTokenizer } {
     let kind = json_required(p, "type")?.as_str()?
     if json_opt(p, "length")? is .Some(c) { let _ = c.as_u64()? }
-    let kinds: Vec<str> = Vec.new()
+    let kinds: Vec<str> = []
     let last_length: u64 = 5
     if json_opt(p, "pretokenizers")? is .Some(list) {
         let items = list
@@ -151,19 +120,11 @@ fn pre_tokenizer_length(p: std.json.Cursor) -> Option<u64> fails { std.json.Bad,
             if json_opt(item, "length")? is .Some(c) { last_length = c.as_u64()? }
         }
     }
-    if kind == "BertPreTokenizer" { return Option.Some(0) }
-    if kind != "Sequence" || kinds.is_empty() || kinds[0] != "BertPreTokenizer" { return Option.None }
-    if kinds.len() == 1 { return Option.Some(0) }
-    if kinds.len() == 2 && kinds[1] == "FixedLength" && last_length > 0 { return Option.Some(last_length) }
-    Option.None
-}
-
-fn char_count(s: [u8]) -> u64 {
-    let n: u64 = 0
-    for i in 0..s.len() {
-        if s[i] < 128 || s[i] >= 192 { n += 1 }
-    }
-    n
+    if kind == "BertPreTokenizer" { return .Some(.None) }
+    if kind != "Sequence" || kinds.is_empty() || kinds[0] != "BertPreTokenizer" { return .None }
+    if kinds.len() == 1 { return .Some(.None) }
+    if kinds.len() == 2 && kinds[1] == "FixedLength" && last_length > 0 { return .Some(.Some(last_length)) }
+    .None
 }
 
 @derive(Copy)
@@ -183,6 +144,33 @@ fn bert_flags(norm: std.json.Cursor) -> BertFlags fails { std.json.Bad, BadToken
     BertFlags { lowercase, clean_text, handle_chinese_chars, strip_accents }
 }
 
+/// The vocab, the unk id and the rest of a WordPiece model.
+fn parse_word_piece(root: std.json.Cursor, model: std.json.Cursor) -> (VocabTable, u32, Model) fails { std.json.Bad, BadTokenizer } {
+    let norm = json_required(root, "normalizer")?
+    let norm_type = json_required(norm, "type")?.as_str()?
+    let .Some(fixed_length) = pre_tokenizer_length(json_required(root, "pre_tokenizer")?)? else {
+        fail unsupported("pre_tokenizer is not BertPreTokenizer (+ FixedLength)")
+    }
+    if norm_type != "BertNormalizer" { fail unsupported("normalizer is not BertNormalizer") }
+    let bert = bert_flags(norm)?
+    let unk_token = json_required(model, "unk_token")?.as_str()?
+    let prefix = json_required(model, "continuing_subword_prefix")?.as_str()?
+    let max_word_chars = json_required(model, "max_input_chars_per_word")?.as_u64()?
+
+    let entries: Vec<VocabEntry> = []
+    let fields = json_required(model, "vocab")?
+    while fields.next_field()? is .Some(f) {
+        entries.push(VocabEntry { key: f.key_str()?, id: json_u32(f.value)? })
+    }
+    let vocab = table_new(move entries)
+    let cont = table_new([
+        VocabEntry { key: e.key[prefix.len()..e.key.len()].clone(), id: e.id }
+        for e in vocab.entries if e.key.starts_with(prefix)
+    ])
+    let .Some(unk_id) = table_get(vocab, unk_token) else { fail unsupported("unk_token is not in the vocab") }
+    (vocab, unk_id, .WordPiece(WordPiece { bert, cont, max_word_chars, fixed_length }))
+}
+
 fn parse_tokenizer(bytes: [u8]) -> Tokenizer fails { std.json.Bad, BadTokenizer, std.Malformed } {
     // Validate the whole document up front: the cursor below only reads what it visits.
     let whole = std.json.Cursor.new(bytes)
@@ -190,187 +178,63 @@ fn parse_tokenizer(bytes: [u8]) -> Tokenizer fails { std.json.Bad, BadTokenizer,
     if !whole.at_end() { fail malformed("trailing data") }
 
     let root = std.json.Cursor.new(bytes)
-    let model = json_required(root, "model")?
-    let model_type = json_required(model, "type")?.as_str()?
-    let unigram = model_type == "Unigram"
-    if !unigram && model_type != "WordPiece" { fail unsupported("model is not WordPiece or Unigram") }
-
-    let fixed_length: u64 = 0
-    let lowercase = false
-    let clean_text = false
-    let handle_chinese_chars = false
-    let strip_accents = false
-    let max_word_chars: u64 = 0
-    let steps: Vec<Step> = Vec.new()
-    let metaspace: u32 = 0
-    let scores: Vec<f64> = Vec.new()
-    let unk_score: f64 = 0.0
-    let byte_fallback = false
-    let byte_ids: Vec<u32> = Vec.new()
-
-    let first = table_new(Vec.new())
-    let vocab_size: u64 = 0
-    let lengths: Vec<u64> = Vec.new()
+    let model_json = json_required(root, "model")?
+    let model_type = json_required(model_json, "type")?.as_str()?
+    let (vocab, unk_id, model) = if model_type == "Unigram" {
+        parse_unigram(root, model_json)?
+    } else if model_type == "WordPiece" {
+        parse_word_piece(root, model_json)?
+    } else {
+        fail unsupported("model is not WordPiece or Unigram")
+    }
+    let lengths = [e.key.char_count() for e in vocab.entries]
     let bound: u64 = 0
-    let cont_entries: Vec<VocabEntry> = Vec.new()
-    let unk_id: u32 = 0
-
-    let norm = json_required(root, "normalizer")?
-    let norm_type = json_required(norm, "type")?.as_str()?
-    let bert: Vec<BertFlags> = Vec.new()
-    if unigram {
-        metaspace = metaspace_replacement(json_required(root, "pre_tokenizer")?)?
-        if norm_type == "Sequence" {
-            let items = json_required(norm, "normalizers")?
-            while items.next_elem()? is .Some(item) {
-                unigram_step(item, mut steps)?
-                if json_required(item, "type")?.as_str()? == "BertNormalizer" { bert.push(bert_flags(item)?) }
-            }
-        } else {
-            unigram_step(norm, mut steps)?
-            if norm_type == "BertNormalizer" { bert.push(bert_flags(norm)?) }
-        }
-        if bert.len() > 1 { fail unsupported("more than one BertNormalizer") }
-    } else {
-        match pre_tokenizer_length(json_required(root, "pre_tokenizer")?)? {
-            Option.Some { value } => { fixed_length = value },
-            Option.None => { fail unsupported("pre_tokenizer is not BertPreTokenizer (+ FixedLength)") },
-        }
-        if norm_type != "BertNormalizer" { fail unsupported("normalizer is not BertNormalizer") }
-        bert.push(bert_flags(norm)?)
-    }
-    for i in 0..bert.len() {
-        lowercase = bert[i].lowercase
-        clean_text = bert[i].clean_text
-        handle_chinese_chars = bert[i].handle_chinese_chars
-        strip_accents = bert[i].strip_accents
-    }
-
-    if unigram {
-        let entries: Vec<VocabEntry> = Vec.new()
-        let lowest = unigram_vocab(model, mut entries, mut scores)?
-        unk_score = lowest - 10.0
-        // Without an `unk_id` the reference fails on an unknown character.
-        let id = json_u32(json_required(model, "unk_id")?)?
-        if id.to_u64() >= entries.len() { fail malformed("unk_id is not in the vocab") }
-        unk_id = id
-        vocab_size = entries.len()
-        bound = entries.len()
-        first = table_new(move entries)
-        for i in 0..first.entries.len() {
-            if i + 1 < first.entries.len() && std.bytes.cmp(first.entries[i].key, first.entries[i + 1].key) == std.Ordering.Equal {
-                continue
-            }
-            lengths.push(char_count(first.entries[i].key))
-        }
-        if json_field(model, "byte_fallback")? is .Some(c) { byte_fallback = c.as_bool()? }
-        byte_ids = byte_piece_ids(first)
-    } else {
-        let unk_token = json_required(model, "unk_token")?.as_str()?
-        let prefix_str = json_required(model, "continuing_subword_prefix")?.as_str()?
-        let prefix = std.bytes.of_str(prefix_str)
-        max_word_chars = json_required(model, "max_input_chars_per_word")?.as_u64()?
-
-        let entries: Vec<VocabEntry> = Vec.new()
-        let vocab_json = json_required(model, "vocab")?
-        let seq: u64 = 0
-        while vocab_json.next_field()? is .Some(f) {
-            entries.push(VocabEntry { key: json_key(f.key_raw)?, id: json_u32(f.value)?, seq })
-            seq += 1
-        }
-        first = table_new(move entries)
-
-        // One pass over the distinct keys: size, token lengths, ids and continuation pieces.
-        for i in 0..first.entries.len() {
-            if i + 1 < first.entries.len() && std.bytes.cmp(first.entries[i].key, first.entries[i + 1].key) == std.Ordering.Equal {
-                continue
-            }
-            let id = first.entries[i].id
-            vocab_size += 1
-            lengths.push(char_count(first.entries[i].key))
-            bound = std.num.max(bound, id.to_u64() + 1)
-            let n = first.entries[i].key.len()
-            if n >= prefix.len() && std.bytes.cmp(first.entries[i].key[0..prefix.len()], prefix) == std.Ordering.Equal {
-                cont_entries.push(VocabEntry { key: first.entries[i].key[prefix.len()..n].to_vec(), id, seq: i })
-            }
-        }
-        match table_get(first, std.bytes.of_str(unk_token)) {
-            Option.Some { value } => { unk_id = value },
-            Option.None => { fail unsupported("unk_token is not in the vocab") },
-        }
-    }
+    for e in vocab.entries { bound = std.num.max(bound, e.id.to_u64() + 1) }
+    // Unigram counts repeated pieces too: its ids are list positions.
+    let vocab_size = if model is .Unigram(_) { bound } else { vocab.entries.len() }
 
     // Added token ids follow `AddedVocabulary::add_tokens` in the tokenizers crate.
-    let added_entries: Vec<VocabEntry> = Vec.new()
-    let max_added: Option<u64> = Option.None
+    let added_entries: Vec<VocabEntry> = []
+    let max_added: Option<u64> = .None
     if json_field(root, "added_tokens")? is .Some(list) {
         let items = list
         while items.next_elem()? is .Some(item) {
-            let content = json_required(item, "content")?.as_str()?
+            let key = json_required(item, "content")?.as_str()?
             let single_word = json_required(item, "single_word")?.as_bool()?
             let lstrip = json_required(item, "lstrip")?.as_bool()?
             let rstrip = json_required(item, "rstrip")?.as_bool()?
             let normalized = json_required(item, "normalized")?.as_bool()?
-            if content.is_empty() || normalized || single_word || lstrip || rstrip {
+            if key.is_empty() || normalized || single_word || lstrip || rstrip {
                 fail unsupported("added token that is empty or uses normalized/single_word/lstrip/rstrip")
             }
-            let key = std.bytes.of_str(content)
-            let id: u64 = vocab_size
-            match table_get(first, key) {
-                Option.Some { value } => { id = value.to_u64() },
-                Option.None => {
-                    if max_added is .Some(max) {
-                        if max >= vocab_size || vocab_size == 0 { id = max + 1 }
-                    }
-                    if id > 4294967295 { fail unsupported("added token id does not fit in u32") }
-                    lengths.push(char_count(key))
-                },
+            let id = vocab_size
+            if table_get(vocab, key) is .Some(known) {
+                id = known.to_u64()
+            } else {
+                if max_added is .Some(max) && (max >= vocab_size || vocab_size == 0) { id = max + 1 }
+                if id > std.u32.MAX.to_u64() { fail unsupported("added token id does not fit in u32") }
+                lengths.push(key.char_count())
             }
-            match max_added {
-                Option.Some { value } => { max_added = Option.Some(std.num.max(value, id)) },
-                Option.None => { max_added = Option.Some(id) },
-            }
+            max_added = .Some(std.num.max(max_added ?? 0, id))
             bound = std.num.max(bound, id + 1)
-            added_entries.push(VocabEntry { key, id: id.to_u32(), seq: added_entries.len() })
+            added_entries.push(VocabEntry { key, id: id.to_u32() })
         }
     }
+    let listed = added_entries.len()
     let added = table_new(move added_entries)
-    for i in 1..std.num.max(added.entries.len(), 1) {
-        if std.bytes.cmp(added.entries[i - 1].key, added.entries[i].key) == std.Ordering.Equal {
-            fail unsupported("duplicated added token")
-        }
-    }
+    if added.entries.len() < listed { fail unsupported("duplicated added token") }
 
     lengths.sort()
     let mid = lengths.len() / 2
-    let median: u64 = 1
-    if lengths.len() % 2 == 1 {
-        median = lengths[mid]
-    } else if !lengths.is_empty() {
-        median = (lengths[mid - 1] + lengths[mid]) / 2
+    let median_token_length: u64 = if lengths.is_empty() {
+        1
+    } else if lengths.len() % 2 == 1 {
+        lengths[mid]
+    } else {
+        (lengths[mid - 1] + lengths[mid]) / 2
     }
 
-    Tokenizer {
-        first,
-        cont: table_new(move cont_entries),
-        added,
-        unk_id,
-        max_word_chars,
-        clean_text,
-        handle_chinese_chars,
-        strip_accents,
-        lowercase,
-        fixed_length,
-        median_token_length: median,
-        bound,
-        unigram,
-        steps,
-        metaspace,
-        scores,
-        unk_score,
-        byte_fallback,
-        byte_ids,
-    }
+    Tokenizer { vocab, added, unk_id, median_token_length, bound, model }
 }
 
 /// Reads a `tokenizer.json`: BertNormalizer + BertPreTokenizer (+ FixedLength) +
@@ -391,27 +255,11 @@ pub fn Tokenizer.id_bound(t: Tokenizer) -> u64 { t.bound }
 
 // --- BertNormalizer ----------------------------------------------------------
 
-/// Code points of `s`, which must be valid UTF-8.
-fn decode_utf8(s: [u8]) -> Vec<u32> {
-    let out: Vec<u32> = Vec.new()
-    let i: u64 = 0
-    while i < s.len() {
-        let b = s[i].to_u32()
-        let n: u64 = 1
-        let c = b
-        if b >= 0xF0 {
-            n = 4
-            c = b & 0x07
-        } else if b >= 0xE0 {
-            n = 3
-            c = b & 0x0F
-        } else if b >= 0xC0 {
-            n = 2
-            c = b & 0x1F
-        }
-        for k in 1..n { c = c * 64 + (s[i + k].to_u32() & 0x3F) }
-        out.push(c)
-        i += n
+fn str_chars(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in s.chars() {
+        let scalar: u32 = c
+        out.push(scalar)
     }
     out
 }
@@ -427,57 +275,43 @@ fn is_chinese_char(c: u32) -> bool {
         || (c >= 0x2F800 && c <= 0x2FA1F)
 }
 
-@derive(Copy)
-struct Marked {
-    class: u32
-    seq: u64
-    c: u32
-}
-
-/// Stable sort of the pending combining marks by class, appended to `out`.
-fn flush_marks(mut out: Vec<u32>, mut marks: Vec<Marked>) {
-    marks.sort_by { a, b =>
-        match a.class.cmp(b.class) {
-            std.Ordering.Equal => a.seq.cmp(b.seq),
-            other => other,
-        }
-    }
-    for m in marks { out.push(m.c) }
+/// Appends the pending `(combining class, character)` marks to `out` in class order.
+fn flush_marks(mut out: Vec<u32>, mut marks: Vec<(u32, u32)>) {
+    marks.sort_by_key { m => m.0 }
+    for m in marks { out.push(m.1) }
     marks.clear()
 }
 
 fn nfd(chars: [u32]) -> Vec<u32> {
-    let decomposed: Vec<u32> = Vec.new()
-    for i in 0..chars.len() { ucd_push_decomposed(mut decomposed, chars[i]) }
-    let out: Vec<u32> = Vec.new()
-    let marks: Vec<Marked> = Vec.new()
-    for i in 0..decomposed.len() {
-        let c = decomposed[i]
+    let decomposed: Vec<u32> = []
+    for c in chars { ucd_push_decomposed(mut decomposed, c) }
+    let out: Vec<u32> = []
+    let marks: Vec<(u32, u32)> = []
+    for c in decomposed {
         let class = ucd_combining_class(c)
         if class == 0 {
             flush_marks(mut out, mut marks)
             out.push(c)
         } else {
-            marks.push(Marked { class, seq: i, c })
+            marks.push((class, c))
         }
     }
     flush_marks(mut out, mut marks)
     out
 }
 
-fn normalize(t: Tokenizer, chars: [u32]) -> Vec<u32> {
-    let staged: Vec<u32> = Vec.new()
-    for i in 0..chars.len() {
-        let c = chars[i]
-        if t.clean_text {
-            let layout = c == 9 || c == 10 || c == 13
+fn normalize(bert: BertFlags, chars: [u32]) -> Vec<u32> {
+    let staged: Vec<u32> = []
+    for c in chars {
+        if bert.clean_text {
+            let layout = c == '\t' || c == '\n' || c == '\r'
             if c == 0 || c == 0xFFFD || (!layout && ucd_is_other(c)) { continue }
             if layout || ucd_is_whitespace(c) {
                 staged.push(' ')
                 continue
             }
         }
-        if t.handle_chinese_chars && is_chinese_char(c) {
+        if bert.handle_chinese_chars && is_chinese_char(c) {
             staged.push(' ')
             staged.push(c)
             staged.push(' ')
@@ -485,12 +319,11 @@ fn normalize(t: Tokenizer, chars: [u32]) -> Vec<u32> {
             staged.push(c)
         }
     }
-    if t.strip_accents { staged = nfd(staged.view_of()) }
-    let out: Vec<u32> = Vec.new()
-    for i in 0..staged.len() {
-        let c = staged[i]
-        if t.strip_accents && ucd_is_nonspacing_mark(c) { continue }
-        if t.lowercase { ucd_push_lowercase(mut out, c) } else { out.push(c) }
+    if bert.strip_accents { staged = nfd(staged) }
+    let out: Vec<u32> = []
+    for c in staged {
+        if bert.strip_accents && ucd_is_nonspacing_mark(c) { continue }
+        if bert.lowercase { ucd_push_lowercase(mut out, c) } else { out.push(c) }
     }
     out
 }
@@ -503,92 +336,83 @@ fn is_punct(c: u32) -> bool {
 }
 
 /// Greedy longest-match-first; a word that cannot be fully split is a single unk.
-fn word_to_ids(t: Tokenizer, word: [u8], chars: u64, mut out: Vec<u32>) {
-    if chars > t.max_word_chars {
+fn word_to_ids(t: Tokenizer, w: WordPiece, word: str, chars: u64, mut out: Vec<u32>) {
+    if chars > w.max_word_chars {
         out.push(t.unk_id)
         return
     }
     let mark = out.len()
     let start: u64 = 0
     while start < word.len() {
-        let found = if start == 0 {
-            table_longest(t.first, word, start, word.len())
-        } else {
-            table_longest(t.cont, word, start, word.len())
+        // One call per branch: `if` as an argument would clone the table.
+        let found = if start == 0 { table_longest(t.vocab, word, start) } else { table_longest(w.cont, word, start) }
+        let .Some((id, n)) = found else {
+            out.truncate(mark)
+            out.push(t.unk_id)
+            return
         }
-        match found {
-            Option.Some { value: (id, n) } => {
-                out.push(id)
-                start += n
-            },
-            Option.None => {
-                while out.len() > mark { let _ = out.pop() ?? 0 }
-                out.push(t.unk_id)
-                return
-            },
-        }
+        out.push(id)
+        start += n
     }
 }
 
 /// Normalize, pre-tokenize and WordPiece a span with no added tokens.
-fn encode_span(t: Tokenizer, span: [u8], mut out: Vec<u32>) {
-    let chars_in = decode_utf8(span)
-    let text = normalize(t, chars_in.view_of())
+fn word_piece_span(t: Tokenizer, w: WordPiece, span: str, mut out: Vec<u32>) {
     let word = ""
     let chars: u64 = 0
-    for i in 0..text.len() {
-        let c = text[i]
+    for c in normalize(w.bert, str_chars(span)) {
         let space = ucd_is_whitespace(c)
         let punct = !space && is_punct(c)
-        let full = t.fixed_length > 0 && chars == t.fixed_length
-        if chars > 0 && (space || punct || full) {
-            word_to_ids(t, word, chars, mut out)
-            std.text.clear(mut word)
+        if chars > 0 && (space || punct || w.fixed_length == .Some(chars)) {
+            word_to_ids(t, w, word, chars, mut out)
+            word.clear()
             chars = 0
         }
-        if !space {
-            std.text.push_scalar(mut word, c)
-            chars += 1
-            if punct {
-                word_to_ids(t, word, chars, mut out)
-                std.text.clear(mut word)
-                chars = 0
-            }
+        if space { continue }
+        word.push_scalar(c)
+        chars += 1
+        if punct {
+            word_to_ids(t, w, word, chars, mut out)
+            word.clear()
+            chars = 0
         }
     }
-    if chars > 0 { word_to_ids(t, word, chars, mut out) }
+    if chars > 0 { word_to_ids(t, w, word, chars, mut out) }
+}
+
+fn encode_span(t: Tokenizer, span: str, mut out: Vec<u32>) {
+    match t.model {
+        .WordPiece(w) => word_piece_span(t, w, span, mut out),
+        .Unigram(u) => unigram_span(t, u, span, mut out),
+    }
 }
 
 /// Added tokens are matched leftmost-longest on the raw text, before normalization.
-fn encode(t: Tokenizer, text: [u8]) -> Vec<u32> {
-    let out: Vec<u32> = Vec.new()
+fn encode(t: Tokenizer, text: str) -> Vec<u32> {
+    let out: Vec<u32> = []
     let start: u64 = 0
     let i: u64 = 0
     while i < text.len() {
         // A UTF-8 key cannot match starting at a continuation byte.
-        match table_longest(t.added, text, i, text.len()) {
-            Option.Some { value: (id, n) } => {
-                if t.unigram { unigram_span(t, text[start..i], mut out) } else { encode_span(t, text[start..i], mut out) }
-                out.push(id)
-                i += n
-                start = i
-            },
-            Option.None => { i += 1 },
+        if table_longest(t.added, text, i) is .Some((id, n)) {
+            encode_span(t, text[start..i], mut out)
+            out.push(id)
+            i += n
+            start = i
+        } else {
+            i += 1
         }
     }
-    let rest = text[start..text.len()]
-    if t.unigram { unigram_span(t, rest, mut out) } else { encode_span(t, rest, mut out) }
+    encode_span(t, text[start..text.len()], mut out)
     out
 }
 
 /// Byte length of the first `chars` characters of `s`.
-fn prefix_bytes(s: [u8], chars: u64) -> u64 {
+fn prefix_bytes(s: str, chars: u64) -> u64 {
     let n: u64 = 0
-    for i in 0..s.len() {
-        if s[i] < 128 || s[i] >= 192 {
-            if n == chars { return i }
-            n += 1
-        }
+    for (at, _) in s.char_indices() {
+        if n == chars { return at }
+        n += 1
     }
     s.len()
 }
@@ -596,20 +420,12 @@ fn prefix_bytes(s: [u8], chars: u64) -> u64 {
 /// Cuts `text` to `max_length * median_token_length` chars, tokenizes, keeps the
 /// first `max_length` ids and only then drops unk ids.
 pub fn Tokenizer.tokenize(t: Tokenizer, text: str, max_length: Option<u64>) -> Vec<u32> {
-    let bytes = std.bytes.of_str(text)
-    let end = bytes.len()
-    if max_length is .Some(max) {
-        // A product past the byte length (or u64) means no cut.
-        if t.median_token_length == 0 || max <= bytes.len() {
-            end = prefix_bytes(bytes, max * t.median_token_length)
-        }
+    let end = text.len()
+    // A product past the byte length (or u64) means no cut.
+    if max_length is .Some(max) && (t.median_token_length == 0 || max <= text.len()) {
+        end = prefix_bytes(text, max * t.median_token_length)
     }
-    let ids = encode(t, bytes[0..end])
-    let keep = ids.len()
-    if max_length is .Some(max) { keep = std.num.min(keep, max) }
-    let out: Vec<u32> = Vec.new()
-    for i in 0..keep {
-        if ids[i] != t.unk_id { out.push(ids[i]) }
-    }
-    out
+    let ids = encode(t, text[0..end])
+    if max_length is .Some(max) { ids.truncate(std.num.min(ids.len(), max)) }
+    [id for id in ids if id != t.unk_id]
 }

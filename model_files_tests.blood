@@ -52,10 +52,10 @@ test "local folder with missing files is an error, not a download" {
 }
 
 test "parent folders match Rust" {
-    assert (parent_folder("a/b/") ?? "none") == "a"
-    assert (parent_folder("a") ?? "none") == ""
-    assert (parent_folder("/a") ?? "none") == "/"
-    assert (parent_folder("/") ?? "none") == "none"
+    assert (std.path.parent("a/b/") ?? "none") == "a"
+    assert (std.path.parent("a") ?? "none") == ""
+    assert (std.path.parent("/a") ?? "none") == "/"
+    assert (std.path.parent("/") ?? "none") == "none"
 }
 
 test "repo ID validation" {
