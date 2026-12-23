@@ -17,6 +17,8 @@ struct VocabEntry {
 /// Distinct entries sorted by key bytes. Binary search instead of a hash map: keys are untrusted.
 struct VocabTable {
     entries: Vec<VocabEntry>
+    /// `key_prefix` of each entry, so most lookups never touch the keys.
+    prefixes: Vec<u64>
 }
 
 /// A duplicated key keeps its last value.
@@ -25,16 +27,38 @@ fn table_new(move entries: Vec<VocabEntry>) -> VocabTable {
     entries.reverse()
     entries.sort_by { a, b => std.text.cmp(a.key, b.key) }
     entries.dedup_by { a, b => a.key == b.key }
-    VocabTable { entries }
+    let prefixes = [key_prefix(e.key) for e in entries]
+    VocabTable { entries, prefixes }
+}
+
+/// The first 8 bytes, zero-padded, as a number that sorts like the bytes.
+fn key_prefix(key: [u8]) -> u64 {
+    if key.len() >= 8 { return std.bytes.load_u64_be(key, 0) }
+    let n: u64 = 0
+    for b in key { n = (n << 8) | b.to_u64() }
+    if key.is_empty() { 0 } else { n << (64 - 8 * key.len()) }
 }
 
 fn table_get(t: VocabTable, key: [u8]) -> Option<u32> {
-    try {
-        let i = t.entries.view_of().binary_search_by { e => std.bytes.cmp(e.key, key) }?
-        .Some(t.entries[i].id)
-    } catch {
-        NotFound {} => .None
+    let prefix = key_prefix(key)
+    let lo: u64 = 0
+    let hi = t.prefixes.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let at = t.prefixes[mid]
+        if at == prefix {
+            match std.bytes.cmp(t.entries[mid].key, key) {
+                .Equal => return .Some(t.entries[mid].id),
+                .Less => { lo = mid + 1 },
+                .Greater => { hi = mid },
+            }
+        } else if at < prefix {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
     }
+    .None
 }
 
 /// The longest non-empty key starting at `at`, with its length.
@@ -108,6 +132,64 @@ fn json_field(object: std.json.Cursor, key: str) -> Option<std.json.Cursor> fail
     object.get_field(key)?
 }
 
+/// An object cut in one validating pass, as walking past a huge value for every small field is slow.
+struct JsonSplit {
+    /// The object without its big fields.
+    small: std.bytes.Bytes
+    /// Where the value of each big field is, unless absent or null.
+    big: Vec<Option<(u64, u64)>>
+}
+
+fn json_split(object: [u8], big: [str]) -> JsonSplit fails { std.json.Bad, BadTokenizer } {
+    let small = std.bytes.Bytes.new()
+    small.push_byte('{')
+    let ranges: Vec<Option<(u64, u64)>> = Vec.filled(big.len(), .None)
+    let seen: Vec<bool> = Vec.filled(big.len(), false)
+    let c = std.json.Cursor.new(object)
+    while true {
+        // Copied out of the field, as `c.offset()` is out of reach while `f` borrows `c`.
+        let which: Option<u64> = .None
+        let size: u64 = 0
+        let absent = false
+        if c.next_field()? is .Some(f) {
+            for i in 0..big.len() { if f.key_eq(big[i]) { which = .Some(i) } }
+            let raw = f.value.raw()?
+            size = raw.len()
+            absent = f.value.kind()? == .Null
+            if which is .None {
+                if small.len() > 1 { small.push_byte(',') }
+                small.push_byte('"')
+                small.push_bytes(f.key_raw)
+                small.push_str("\":")
+                small.push_bytes(raw)
+            }
+        } else {
+            break
+        }
+        if which is .Some(i) {
+            if seen[i] { fail malformed("duplicate field `${big[i]}`") }
+            seen[i] = true
+            if !absent { ranges[i] = .Some((c.offset() - size, c.offset())) }
+        }
+    }
+    if !c.at_end() { fail malformed("trailing data") }
+    small.push_byte('}')
+    JsonSplit { small, big: ranges }
+}
+
+/// The bytes of big field `i`, called `key`.
+fn JsonSplit.required(s: JsonSplit, object: [u8], i: u64, key: str) -> [u8] from { object } fails { BadTokenizer } {
+    let .Some((from, to)) = s.big[i] else { fail unsupported("missing `${key}`") }
+    object[from..to]
+}
+
+fn json_len(list: std.json.Cursor) -> u64 fails { std.json.Bad } {
+    let items = list
+    let count: u64 = 0
+    while items.next_elem()? is .Some(_) { count += 1 }
+    count
+}
+
 /// Like `json_field`, with `null` read as absent.
 fn json_opt(object: std.json.Cursor, key: str) -> Option<std.json.Cursor> fails { std.json.Bad, BadTokenizer } {
     if json_field(object, key)? is .Some(c) && c.kind()? != std.json.Kind.Null { return .Some(c) }
@@ -167,7 +249,7 @@ fn bert_flags(norm: std.json.Cursor) -> BertFlags fails { std.json.Bad, BadToken
 }
 
 /// The vocab, the unk id and the rest of a WordPiece model.
-fn parse_word_piece(root: std.json.Cursor, model: std.json.Cursor) -> (VocabTable, u32, Model) fails { std.json.Bad, BadTokenizer } {
+fn parse_word_piece(root: std.json.Cursor, model: std.json.Cursor, vocab_json: [u8]) -> (VocabTable, u32, Model) fails { std.json.Bad, BadTokenizer } {
     let norm = json_required(root, "normalizer")?
     let norm_type = json_required(norm, "type")?.as_str()?
     let .Some(fixed_length) = pre_tokenizer_length(json_required(root, "pre_tokenizer")?)? else {
@@ -180,7 +262,7 @@ fn parse_word_piece(root: std.json.Cursor, model: std.json.Cursor) -> (VocabTabl
     let max_word_chars = json_required(model, "max_input_chars_per_word")?.as_u64()?
 
     let entries: Vec<VocabEntry> = []
-    let fields = json_required(model, "vocab")?
+    let fields = std.json.Cursor.new(vocab_json)
     while fields.next_field()? is .Some(f) {
         entries.push(VocabEntry { key: f.key_str()?, id: json_u32(f.value)? })
     }
@@ -194,20 +276,18 @@ fn parse_word_piece(root: std.json.Cursor, model: std.json.Cursor) -> (VocabTabl
 }
 
 fn parse_tokenizer(bytes: [u8]) -> Tokenizer fails { std.json.Bad, BadTokenizer, std.Malformed } {
-    // Validate the whole document up front: the cursor below only reads what it visits.
-    let whole = std.json.Cursor.new(bytes)
-    whole.skip_value()?
-    if !whole.at_end() { fail malformed("trailing data") }
-
-    let root = std.json.Cursor.new(bytes)
-    let model_json = json_required(root, "model")?
+    let file = json_split(bytes, ["model"])?
+    let root = std.json.Cursor.new(file.small)
+    let model_bytes = file.required(bytes, 0, "model")?
+    let fields = json_split(model_bytes, ["vocab", "merges"])?
+    let model_json = std.json.Cursor.new(fields.small)
     let model_type = json_required(model_json, "type")?.as_str()?
     let (vocab, unk_id, model) = if model_type == "Unigram" {
-        parse_unigram(root, model_json)?
+        parse_unigram(root, model_json, fields.required(model_bytes, 0, "vocab")?)?
     } else if model_type == "WordPiece" {
-        parse_word_piece(root, model_json)?
+        parse_word_piece(root, model_json, fields.required(model_bytes, 0, "vocab")?)?
     } else if model_type == "BPE" {
-        parse_bpe(root, model_json)?
+        parse_bpe(root, model_json, fields.required(model_bytes, 0, "vocab")?, fields.required(model_bytes, 1, "merges")?)?
     } else {
         fail unsupported("model is not WordPiece, Unigram or BPE")
     }

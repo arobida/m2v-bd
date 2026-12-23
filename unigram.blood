@@ -100,16 +100,13 @@ fn serde_f64(raw: [u8], pow10: [f64]) -> f64 fails { BadTokenizer } {
 // --- tokenizer.json ----------------------------------------------------------
 
 /// The `[piece, score]` list: entries (id = position) and one score per position.
-fn unigram_vocab(model: std.json.Cursor) -> (Vec<VocabEntry>, Vec<f64>) fails { std.json.Bad, BadTokenizer, std.Malformed } {
+fn unigram_vocab(vocab_json: [u8]) -> (Vec<VocabEntry>, Vec<f64>) fails { std.json.Bad, BadTokenizer, std.Malformed } {
     let pow10 = pow10_table()?
     let entries: Vec<VocabEntry> = []
     let scores: Vec<f64> = []
-    let list = json_required(model, "vocab")?
+    let list = std.json.Cursor.new(vocab_json)
     while list.next_elem()? is .Some(item) {
-        let parts = item
-        let count: u64 = 0
-        while parts.next_elem()? is .Some(_) { count += 1 }
-        if count != 2 { fail malformed("vocab entry is not [piece, score]") }
+        if json_len(item)? != 2 { fail malformed("vocab entry is not [piece, score]") }
         if entries.len() >= std.u32.MAX.to_u64() { fail unsupported("vocab is too large") }
         entries.push(VocabEntry { key: item.index(0)?.as_str()?, id: entries.len().to_u32() })
         scores.push(serde_f64(item.index(1)?.raw()?, pow10)?)
@@ -123,9 +120,9 @@ fn byte_piece_ids(pieces: VocabTable) -> Vec<Option<u32>> {
 }
 
 /// The vocab, the unk id and the rest of a Unigram model.
-fn parse_unigram(root: std.json.Cursor, model: std.json.Cursor) -> (VocabTable, u32, Model) fails { std.json.Bad, BadTokenizer, std.Malformed } {
+fn parse_unigram(root: std.json.Cursor, model: std.json.Cursor, vocab_json: [u8]) -> (VocabTable, u32, Model) fails { std.json.Bad, BadTokenizer, std.Malformed } {
     let pipeline = parse_pipeline(root)?
-    let (entries, scores) = unigram_vocab(model)?
+    let (entries, scores) = unigram_vocab(vocab_json)?
     if scores.is_empty() { fail malformed("empty vocab") }
     let lowest = scores[0]
     for s in scores { lowest = std.f64.min(lowest, s) }

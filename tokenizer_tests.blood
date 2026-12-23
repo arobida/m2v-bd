@@ -361,3 +361,22 @@ test "bpe refuses what it cannot reproduce" {
     let broken = r#"{"type":"Split","pattern":{"Regex":"("},"behavior":"Isolated","invert":false}"#
     assert refusal(bpe_json(broken, r#""merges":[]"#)).starts_with("unsupported tokenizer: regex `(`")
 }
+
+test "vocab lookups compare past the 8-byte prefix" {
+    let keys = ["", "a", "a\0", "a\0\0", "abcdefgh", "abcdefgh\0", "abcdefghi", "abcdefghj", "\u{10ffff}\u{10ffff}", "\u{10ffff}\u{10ffff}z"]
+    let t = table_new([VocabEntry { key: keys[i].clone(), id: i.to_u32() } for i in 0..keys.len()])
+    for i in 0..keys.len() { assert table_get(t, keys[i]) == .Some(i.to_u32()) }
+    for missing in ["b", "abcdefg", "abcdefghk", "abcdefghia", "\0"] { assert table_get(t, missing) is .None }
+}
+
+test "model fields in any order, repeated, null or followed by junk" {
+    let shape = r#"{"model":{"merges":["a b"],"vocab":{"a":1,"b":2,"ab":4},"type":"BPE"},"added_tokens":[]}"#
+    check_ids(Tokenizer.from_json(std.bytes.of_str(" $shape \n"))?, "ab", .None, [4])
+    let escaped = shape.replace("\"vocab\"", "\"voc\\u0061b\"")
+    check_ids(Tokenizer.from_json(std.bytes.of_str(escaped))?, "ab", .None, [4])
+    assert refusal(std.bytes.of_str("$shape x")) == "malformed tokenizer.json: trailing data"
+    let twice = shape.replace("\"type\"", "\"vocab\":{},\"type\"")
+    assert refusal(std.bytes.of_str(twice)) == "malformed tokenizer.json: duplicate field `vocab`"
+    let absent = shape.replace("[\"a b\"]", "null")
+    assert refusal(std.bytes.of_str(absent)) == "unsupported tokenizer: missing `merges`"
+}

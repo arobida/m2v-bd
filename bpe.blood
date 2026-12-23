@@ -33,11 +33,11 @@ fn merge_sides(item: std.json.Cursor) -> (str, str) fails { std.json.Bad, BadTok
         if sides.len() != 2 { fail malformed("merge is not a pair") }
         return (sides[0].clone(), sides[1].clone())
     }
+    if json_len(item)? != 2 { fail malformed("merge is not a pair") }
     let parts = item
-    let count: u64 = 0
-    while parts.next_elem()? is .Some(_) { count += 1 }
-    if count != 2 { fail malformed("merge is not a pair") }
-    (item.index(0)?.as_str()?, item.index(1)?.as_str()?)
+    let sides = ["", ""]
+    for i in 0..2 { if parts.next_elem()? is .Some(side) { sides[i] = side.as_str()? } }
+    (sides[0].clone(), sides[1].clone())
 }
 
 fn merge_id(vocab: VocabTable, piece: str) -> u32 fails { BadTokenizer } {
@@ -50,14 +50,14 @@ fn json_flag(object: std.json.Cursor, key: str) -> bool fails { std.json.Bad, Ba
 }
 
 /// The vocab, the unk id and the rest of a BPE model.
-fn parse_bpe(root: std.json.Cursor, model: std.json.Cursor) -> (VocabTable, u32, Model) fails { std.json.Bad, BadTokenizer } {
+fn parse_bpe(root: std.json.Cursor, model: std.json.Cursor, vocab_json: [u8], merges_json: [u8]) -> (VocabTable, u32, Model) fails { std.json.Bad, BadTokenizer } {
     let pipeline = parse_pipeline(root)?
     if json_opt(model, "dropout")? is .Some(_) { fail unsupported("BPE dropout") }
     for key in ["continuing_subword_prefix", "end_of_word_suffix"] {
         if json_opt(model, key)? is .Some(c) && !c.as_str()?.is_empty() { fail unsupported("BPE $key") }
     }
     let entries: Vec<VocabEntry> = []
-    let fields = json_required(model, "vocab")?
+    let fields = std.json.Cursor.new(vocab_json)
     while fields.next_field()? is .Some(f) {
         entries.push(VocabEntry { key: f.key_str()?, id: json_u32(f.value)? })
     }
@@ -71,7 +71,7 @@ fn parse_bpe(root: std.json.Cursor, model: std.json.Cursor) -> (VocabTable, u32,
 
     let merges: Vec<Merge> = []
     let merged: Vec<u32> = []
-    let list = json_required(model, "merges")?
+    let list = std.json.Cursor.new(merges_json)
     while list.next_elem()? is .Some(item) {
         let (left, right) = merge_sides(item)?
         let pair = pair_of(merge_id(vocab, left)?, merge_id(vocab, right)?)
