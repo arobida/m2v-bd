@@ -64,6 +64,9 @@ struct AddedToken {
     rstrip: bool
 }
 
+/// The unk id of a model without one. Real ids are smaller.
+const NO_UNK: u32 = std.u32.MAX
+
 pub struct Tokenizer {
     vocab: VocabTable
     added: Vec<AddedToken>
@@ -80,6 +83,7 @@ pub struct Tokenizer {
 enum Model {
     WordPiece(WordPiece),
     Unigram(Unigram),
+    Bpe(Bpe),
 }
 
 struct WordPiece {
@@ -202,8 +206,10 @@ fn parse_tokenizer(bytes: [u8]) -> Tokenizer fails { std.json.Bad, BadTokenizer,
         parse_unigram(root, model_json)?
     } else if model_type == "WordPiece" {
         parse_word_piece(root, model_json)?
+    } else if model_type == "BPE" {
+        parse_bpe(root, model_json)?
     } else {
-        fail unsupported("model is not WordPiece or Unigram")
+        fail unsupported("model is not WordPiece, Unigram or BPE")
     }
     let lengths = [e.key.char_count() for e in vocab.entries]
     let bound: u64 = 0
@@ -452,14 +458,26 @@ fn word_piece_span(t: Tokenizer, w: WordPiece, span: [u32], mut out: Vec<u32>) {
 fn normalize_span(model: Model, span: str) -> Vec<u32> {
     match model {
         .WordPiece(w) => normalize(w.bert, str_chars(span)),
-        .Unigram(u) => unigram_normalize(u, span),
+        .Unigram(u) => u.pipeline.normalize(span),
+        .Bpe(b) => b.pipeline.normalize(span),
     }
 }
 
 fn encode_span(t: Tokenizer, span: [u32], mut out: Vec<u32>) {
     match t.model {
         .WordPiece(w) => word_piece_span(t, w, span, mut out),
-        .Unigram(u) => unigram_span(t, u, span, mut out),
+        .Unigram(u) => pre_tokenize(t, u.pipeline, 0, chars_str(span), mut out),
+        .Bpe(b) => pre_tokenize(t, b.pipeline, 0, chars_str(span), mut out),
+    }
+}
+
+/// Runs the model on one piece from `pre_tokenize`.
+fn encode_piece(t: Tokenizer, piece: str, mut out: Vec<u32>) {
+    match t.model {
+        .Unigram(u) => viterbi(t, u, piece, mut out),
+        .Bpe(b) => bpe_piece(t, b, piece, mut out),
+        // WordPiece splits words itself, in `word_piece_span`.
+        .WordPiece(_) => {},
     }
 }
 

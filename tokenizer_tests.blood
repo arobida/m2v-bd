@@ -156,8 +156,10 @@ test "sequence pre-tokenizers" {
     check_ids(t, " \t ", .None, [])
     let single = Tokenizer.from_json(unigram_json(lower, "{\"type\":\"Sequence\",\"pretokenizers\":[$META]}", PIECES))?
     check_ids(single, "a  a", .None, [5, 1, 5])
+    // Metaspace first: its "▁" already glues the words, so there is nothing left to split.
     let swapped = "{\"type\":\"Sequence\",\"pretokenizers\":[$META,{\"type\":\"WhitespaceSplit\"}]}"
-    assert refusal(unigram_json(lower, swapped, PIECES)) == "unsupported tokenizer: pre_tokenizer Sequence is not (WhitespaceSplit +) Metaspace or ByteLevel"
+    let glued = Tokenizer.from_json(unigram_json(lower, swapped, PIECES))?
+    check_ids(glued, "a  a", .None, [5, 1, 5])
 }
 
 test "nfc composes past marks of a lower class, and Hangul" {
@@ -185,8 +187,6 @@ test "ByteLevel encodes bytes, and needs no unk_id when every byte is a piece" {
     check_ids(t, "A\u{c9} a", .None, [256, 257, 256])
     check_ids(t, " a\n\u{ad}", .None, [256, 10, 0xC2, 0xAD])
     assert refusal(unigram_json(lower, pre, r#""vocab":[["a",0]]"#)) == "unsupported tokenizer: missing `unk_id`"
-    let regex = r#"{"type":"ByteLevel","add_prefix_space":true,"trim_offsets":false}"#
-    assert refusal(unigram_json(lower, regex, PIECES)) == "unsupported tokenizer: ByteLevel use_regex"
 }
 
 /// `flags` lists the flags that are on.
@@ -295,4 +295,69 @@ test "unigram refuses what it cannot reproduce" {
     assert refusal(unigram_json(STEPS, META, r#""unk_id":1,"vocab":[["a",0]]"#)) == "malformed tokenizer.json: unk_id is not in the vocab"
     assert refusal(unigram_json(STEPS, META, r#""unk_id":0,"vocab":[["a",1e999]]"#)) != "loaded"
     assert refusal(unigram_json(STEPS, META, r#""unk_id":0,"vocab":[["a"]]"#)) == "malformed tokenizer.json: vocab entry is not [piece, score]"
+}
+
+/// a b c ab bc abc " " ▁ and an unk.
+const BPE_VOCAB: str = r#""vocab":{"<unk>":0,"a":1,"b":2,"c":3,"ab":4,"bc":5,"abc":6,"▁":7,"▁a":8,"<0x71>":9,"<0x72>":10}"#
+
+fn bpe_json(pre: str, extra: str) -> Vec<u8> {
+    std.bytes.of_str("{\"added_tokens\":[],\"normalizer\":null,\"pre_tokenizer\":$pre,\"model\":{\"type\":\"BPE\",$BPE_VOCAB,$extra}}")
+}
+
+test "bpe merges by rank, then left to right" {
+    let t = Tokenizer.from_json(bpe_json("null", r#""merges":[["b","c"],["a","b"],["a","bc"]]"#))?
+    check_ids(t, "abc", .None, [6])
+    check_ids(t, "ababc", .None, [4, 6])
+    // The older merge format, and a rank that keeps "a" and "bc" apart.
+    let old = Tokenizer.from_json(bpe_json("null", r#""merges":["b c","a b"]"#))?
+    check_ids(old, "abc", .None, [1, 5])
+    // A repeated merge keeps its last rank.
+    let again = Tokenizer.from_json(bpe_json("null", r#""merges":["b c","a b","b c"]"#))?
+    check_ids(again, "abc", .None, [4, 3])
+    let whole = Tokenizer.from_json(bpe_json("null", r#""ignore_merges":true,"merges":[]"#))?
+    check_ids(whole, "abc", .None, [6])
+    check_ids(whole, "abca", .None, [1, 2, 3, 1])
+}
+
+test "bpe unknown characters" {
+    // Without an unk token they vanish, and their neighbors can merge.
+    let none = Tokenizer.from_json(bpe_json("null", r#""merges":["a b"]"#))?
+    assert encode(none, "aéb") == [4]
+    let single = Tokenizer.from_json(bpe_json("null", r#""unk_token":"<unk>","merges":["a b"]"#))?
+    assert encode(single, "aééb") == [1, 0, 0, 2]
+    let fused = Tokenizer.from_json(bpe_json("null", r#""unk_token":"<unk>","fuse_unk":true,"merges":["a b"]"#))?
+    assert encode(fused, "aééb") == [1, 0, 2]
+    let bytes = Tokenizer.from_json(bpe_json("null", r#""unk_token":"<unk>","byte_fallback":true,"merges":["a b"]"#))?
+    assert encode(bytes, "aqrb") == [1, 9, 10, 2]
+}
+
+fn pieces_of(pre: str, text: str) -> Vec<u32> fails { BadTokenizer } {
+    encode(Tokenizer.from_json(bpe_json(pre, r#""ignore_merges":true,"merges":[]"#))?, text)
+}
+
+test "split and ByteLevel pre-tokenizers" {
+    let split = r#"{"type":"Split","pattern":{"Regex":"bc|b"},"behavior":"Isolated","invert":false}"#
+    // Pieces a, bc, ab c: each is one id, as no merge can join them.
+    assert pieces_of(split, "abcabb")? == [1, 5, 1, 2, 2]
+    let after = r#"{"type":"Split","pattern":{"String":"b"},"behavior":"MergedWithPrevious","invert":false}"#
+    assert pieces_of(after, "ababc")? == [4, 4, 3]
+    // The first alternative wins over a longer one, and an empty match only cuts.
+    let first = r#"{"type":"Split","pattern":{"Regex":"b(?!z)|bc"},"behavior":"Isolated","invert":false}"#
+    assert pieces_of(first, "abc")? == [1, 2, 3]
+    assert pieces_of(r#"{"type":"Split","pattern":{"Regex":"(?=c)"},"behavior":"Isolated","invert":false}"#, "abcab")? == [4, 3, 1, 2]
+    // A literal is not a pattern.
+    assert pieces_of(r#"{"type":"Split","pattern":{"String":"."},"behavior":"Isolated","invert":false}"#, "abc")? == [6]
+    let words = r#"{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true}"#
+    // GPT-2 words: "abc", "'s", " ab". The space is spelled "Ġ", which is not in this vocab.
+    assert pieces_of(words, "abc'sab")? == [6, 4]
+}
+
+test "bpe refuses what it cannot reproduce" {
+    assert refusal(bpe_json("null", r#""dropout":0.1,"merges":[]"#)) == "unsupported tokenizer: BPE dropout"
+    assert refusal(bpe_json("null", r#""end_of_word_suffix":"</w>","merges":[]"#)) == "unsupported tokenizer: BPE end_of_word_suffix"
+    assert refusal(bpe_json("null", r#""merges":["a z"]"#)) == "malformed tokenizer.json: merge token `z` is not in the vocab"
+    assert refusal(bpe_json("null", r#""merges":["a b c"]"#)) == "malformed tokenizer.json: merge is not a pair"
+    assert refusal(bpe_json(r#"{"type":"Punctuation"}"#, r#""merges":[]"#)) == "unsupported tokenizer: pre_tokenizer `Punctuation`"
+    let broken = r#"{"type":"Split","pattern":{"Regex":"("},"behavior":"Isolated","invert":false}"#
+    assert refusal(bpe_json(broken, r#""merges":[]"#)).starts_with("unsupported tokenizer: regex `(`")
 }

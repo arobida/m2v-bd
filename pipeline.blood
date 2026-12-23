@@ -1,0 +1,394 @@
+namespace m2v_bd
+
+// The normalizers and pre-tokenizers in front of a Unigram or BPE model,
+// matching `tokenizers` 0.21.
+
+struct Pipeline {
+    steps: Vec<Step>
+    pre: Vec<PreTokenizer>
+}
+
+/// Each one splits or rewrites every piece the one before it made.
+enum PreTokenizer {
+    WhitespaceSplit,
+    /// With `split`, each replacement character starts a piece of its own.
+    Metaspace { replacement: u32, split: bool },
+    /// Spells each byte as a printable character, after cutting at `pattern`.
+    ByteLevel { add_prefix_space: bool, pattern: Option<regex.PcreMatcher> },
+    /// Cuts around each match, or with `merge_previous` only after it.
+    Split { pattern: regex.PcreMatcher, merge_previous: bool },
+}
+
+/// One normalizer of the sequence.
+enum Step {
+    Bert(BertFlags),
+    Replace { from: Vec<u32>, to: Vec<u32> },
+    /// `Replace` with the regex `\s+`.
+    Spaces { to: Vec<u32> },
+    /// `Replace` with the regex ` {2,}`. No other regex is accepted.
+    DoubleSpaces { to: Vec<u32> },
+    Precompiled(Charsmap),
+    Lowercase,
+    Nfc,
+    Strip { left: bool, right: bool },
+}
+
+/// A missing or null normalizer or pre-tokenizer does nothing.
+fn parse_pipeline(root: std.json.Cursor) -> Pipeline fails { std.json.Bad, BadTokenizer } {
+    let steps: Vec<Step> = []
+    if json_opt(root, "normalizer")? is .Some(norm) { push_steps(norm, mut steps)? }
+    let berts: u64 = 0
+    for s in steps { if s is .Bert(_) { berts += 1 } }
+    if berts > 1 { fail unsupported("more than one BertNormalizer") }
+    let pre: Vec<PreTokenizer> = []
+    if json_opt(root, "pre_tokenizer")? is .Some(p) { push_pre_tokenizers(p, mut pre)? }
+    Pipeline { steps, pre }
+}
+
+/// Whether the model only ever sees ByteLevel's 256 characters.
+fn Pipeline.ends_in_bytes(p: Pipeline) -> bool { p.pre.len() > 0 && p.pre[p.pre.len() - 1] is .ByteLevel { .. } }
+
+/// SentencePiece's `precompiled_charsmap`: a Darts double-array trie from byte
+/// strings to offsets of NUL-terminated replacements in `normalized`.
+struct Charsmap {
+    trie: Vec<u32>
+    normalized: str
+}
+
+fn Charsmap.parse(encoded: str) -> Charsmap fails { BadTokenizer } {
+    try {
+        let blob = std.enc.base64_decode_vec(encoded, .Standard)?
+        if blob.len() < 4 { fail malformed("precompiled_charsmap is truncated") }
+        let units = std.bytes.load_u32_le(blob, 0).to_u64() / 4
+        if units > (blob.len() - 4) / 4 { fail malformed("precompiled_charsmap is truncated") }
+        Charsmap {
+            trie: Vec.from_fn(units) { i => std.bytes.load_u32_le(blob, 4 + i * 4) },
+            normalized: std.text.from_utf8_slice(blob[4 + units * 4..blob.len()])?,
+        }
+    } catch {
+        BadTokenizer { message } => fail BadTokenizer { message },
+        std.Malformed { .. } => fail malformed("precompiled_charsmap is not base64 or not UTF-8"),
+    }
+}
+
+fn trie_offset(unit: u32) -> u64 { ((unit >> 10) << ((unit & 0x200) >> 6)).to_u64() }
+
+/// The replacement for the shortest key that starts `chunk`, as in the reference.
+/// Links that leave a corrupt map, where the reference panics, count as no match.
+fn Charsmap.lookup(m: Charsmap, chunk: str) -> Option<str> {
+    if m.trie.is_empty() { return .None }
+    let node = trie_offset(m.trie[0])
+    for i in 0..chunk.len() {
+        let byte = chunk.byte(i)
+        node = node ^ byte.to_u64()
+        if byte == 0 || node >= m.trie.len() { return .None }
+        let unit = m.trie[node]
+        if unit & 0x800000FF != byte.to_u32() { return .None }
+        node = node ^ trie_offset(unit)
+        if unit & 0x100 != 0 {
+            if node >= m.trie.len() { return .None }
+            let from = (m.trie[node] & 0x7FFFFFFF).to_u64()
+            if from > m.normalized.len() || !m.normalized.is_char_boundary(from) { return .None }
+            let to = m.normalized.find_from("\0", from) ?? m.normalized.len()
+            return .Some(m.normalized[from..to].clone())
+        }
+    }
+    .None
+}
+
+/// Replaces short graphemes whole where the map knows them, else character by character.
+fn Charsmap.apply(m: Charsmap, chars: [u32]) -> Vec<u32> {
+    let text = ""
+    for c in chars { text.push_scalar(c) }
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.text.next_grapheme(text, at)
+        let whole: Option<str> = if end - at < 6 { m.lookup(text[at..end]) } else { .None }
+        if whole is .Some(to) {
+            out.push(to)
+            at = end
+            continue
+        }
+        while at < end {
+            let next = at + std.text.scalar_len(text.byte(at))
+            if m.lookup(text[at..next]) is .Some(to) { out.push(to) } else { out.push(text[at..next]) }
+            at = next
+        }
+    }
+    str_chars(out)
+}
+
+/// Appends the steps of `norm`, flattening nested sequences.
+fn push_steps(norm: std.json.Cursor, mut steps: Vec<Step>) fails { std.json.Bad, BadTokenizer } {
+    if json_required(norm, "type")?.as_str()? != "Sequence" {
+        steps.push(normalizer_step(norm)?)
+        return
+    }
+    let items = json_required(norm, "normalizers")?
+    while items.next_elem()? is .Some(item) { push_steps(item, mut steps)? }
+}
+
+/// One normalizer step; anything not reproduced exactly is refused.
+fn normalizer_step(norm: std.json.Cursor) -> Step fails { std.json.Bad, BadTokenizer } {
+    let kind = json_required(norm, "type")?.as_str()?
+    if kind == "BertNormalizer" { return .Bert(bert_flags(norm)?) }
+    if kind == "Strip" {
+        return .Strip {
+            left: json_required(norm, "strip_left")?.as_bool()?,
+            right: json_required(norm, "strip_right")?.as_bool()?,
+        }
+    }
+    if kind == "Lowercase" { return .Lowercase }
+    if kind == "NFC" { return .Nfc }
+    if kind == "Precompiled" {
+        return .Precompiled(Charsmap.parse(json_required(norm, "precompiled_charsmap")?.as_str()?)?)
+    }
+    if kind != "Replace" { fail unsupported("normalizer `$kind`") }
+    let pattern = json_required(norm, "pattern")?
+    let to = str_chars(json_required(norm, "content")?.as_str()?)
+    let fields = pattern
+    let count: u64 = 0
+    while fields.next_field()? is .Some(_) { count += 1 }
+    if count != 1 { fail unsupported("Replace pattern") }
+    if json_opt(pattern, "String")? is .Some(c) {
+        let from = str_chars(c.as_str()?)
+        if from.is_empty() { fail unsupported("empty Replace pattern") }
+        return .Replace { from, to }
+    }
+    let .Some(regex) = json_opt(pattern, "Regex")? else { fail unsupported("Replace pattern") }
+    let source = regex.as_str()?
+    if source == r"\s+" { return .Spaces { to } }
+    if source == " {2,}" { return .DoubleSpaces { to } }
+    fail unsupported("Replace regex `$source`")
+}
+
+/// Appends the pre-tokenizers of `pre`, flattening nested sequences.
+fn push_pre_tokenizers(pre: std.json.Cursor, mut out: Vec<PreTokenizer>) fails { std.json.Bad, BadTokenizer } {
+    if json_required(pre, "type")?.as_str()? != "Sequence" {
+        out.push(pre_tokenizer_config(pre)?)
+        return
+    }
+    let items = json_required(pre, "pretokenizers")?
+    while items.next_elem()? is .Some(item) { push_pre_tokenizers(item, mut out)? }
+}
+
+/// GPT-2's word pattern, ByteLevel's `use_regex`.
+const GPT2_WORDS: str = r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"
+
+/// The PCRE engine, as `regex.Matcher` prefers the longest alternative over the first.
+fn compile_pattern(source: str) -> regex.PcreMatcher fails { BadTokenizer } {
+    try {
+        regex.compile_pcre(source)?
+    } catch {
+        regex.Refused { why, .. } => fail unsupported("regex `$source`: $why"),
+    }
+}
+
+/// All matches, left to right. An empty one is only a place to cut.
+fn find_matches(m: regex.PcreMatcher, text: str) -> Vec<regex.Span> {
+    let out: Vec<regex.Span> = []
+    let scratch = m.scratch()
+    let from: u64 = 0
+    while from < text.len() {
+        let found = try {
+            m.try_find_at_scratch(text, from, mut scratch)?
+        } catch {
+            // Megabytes without a break; wrong ids would be worse than stopping.
+            regex.MatchLimitExceeded { .. } => {
+                assert false
+                .None
+            },
+        }
+        let .Some(span) = found else { break }
+        out.push(span)
+        from = span.hi
+        if span.lo == span.hi && from < text.len() { from += std.text.scalar_len(text.byte(from)) }
+    }
+    out
+}
+
+/// One pre-tokenizer; anything not reproduced exactly is refused.
+fn pre_tokenizer_config(pre: std.json.Cursor) -> PreTokenizer fails { std.json.Bad, BadTokenizer } {
+    let kind = json_required(pre, "type")?.as_str()?
+    if kind == "WhitespaceSplit" { return .WhitespaceSplit }
+    if kind == "ByteLevel" {
+        // Like `split` below, `use_regex` is on by default.
+        let use_regex = if json_opt(pre, "use_regex")? is .Some(c) { c.as_bool()? } else { true }
+        let pattern: Option<regex.PcreMatcher> = if use_regex { .Some(compile_pattern(GPT2_WORDS)?) } else { .None }
+        return .ByteLevel { add_prefix_space: json_required(pre, "add_prefix_space")?.as_bool()?, pattern }
+    }
+    if kind == "Split" {
+        if json_required(pre, "invert")?.as_bool()? { fail unsupported("Split invert") }
+        let behavior = json_required(pre, "behavior")?.as_str()?
+        if behavior != "Isolated" && behavior != "MergedWithPrevious" { fail unsupported("Split behavior `$behavior`") }
+        let source = json_required(pre, "pattern")?
+        let pattern = ""
+        if json_opt(source, "Regex")? is .Some(c) {
+            pattern = c.as_str()?
+        } else {
+            let literal = json_required(source, "String")?.as_str()?
+            for c in literal.chars() { pattern.push("\\x{${std.text.fmt_hex_u64(c.to_u64(), 1)}}") }
+        }
+        return .Split { pattern: compile_pattern(pattern)?, merge_previous: behavior == "MergedWithPrevious" }
+    }
+    if kind != "Metaspace" { fail unsupported("pre_tokenizer `$kind`") }
+    if json_opt(pre, "prepend_scheme")? is .Some(c) {
+        if c.as_str()? != "always" { fail unsupported("Metaspace prepend_scheme other than always") }
+    }
+    if json_opt(pre, "add_prefix_space")? is .Some(c) {
+        if !c.as_bool()? { fail unsupported("Metaspace add_prefix_space false") }
+    }
+    let chars = str_chars(json_required(pre, "replacement")?.as_str()?)
+    if chars.len() != 1 { fail unsupported("Metaspace replacement is not one character") }
+    let split = if json_opt(pre, "split")? is .Some(c) { c.as_bool()? } else { true }
+    .Metaspace { replacement: chars[0], split }
+}
+
+/// GPT-2's printable stand-in for a byte: itself where printable, else the next one from U+0100.
+fn byte_char(b: u8) -> u32 {
+    let c = b.to_u32()
+    if c <= 32 { return 256 + c }
+    if c >= 127 && c <= 160 { return 256 + 33 + (c - 127) }
+    if c == 173 { return 256 + 67 }
+    c
+}
+
+fn has_all_bytes(pieces: VocabTable) -> bool {
+    for b in 0..256 {
+        let piece = ""
+        piece.push_scalar(byte_char(b.to_u8()))
+        if table_get(pieces, piece) is .None { return false }
+    }
+    true
+}
+
+// --- encoding ----------------------------------------------------------------
+
+/// `chars` with each match replaced by `to`; `match_len` is the match length at an index, 0 for none.
+fn replace_all(chars: [u32], to: [u32], match_len: |u64| -> u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let k: u64 = 0
+    while k < chars.len() {
+        let taken = match_len(k)
+        if taken > 0 {
+            for c in to { out.push(c) }
+            k += taken
+        } else {
+            out.push(chars[k])
+            k += 1
+        }
+    }
+    out
+}
+
+/// How many characters of `chars` from `at` on are whitespace.
+fn space_run(chars: [u32], at: u64) -> u64 {
+    let end = at
+    while end < chars.len() && ucd_is_whitespace(chars[end]) { end += 1 }
+    end - at
+}
+
+fn apply_step(step: Step, chars: [u32]) -> Vec<u32> {
+    match step {
+        .Bert(flags) => normalize(flags, chars),
+        .Replace { from, to } => replace_all(chars, to) { k =>
+            if from.len() <= chars.len() - k && std.slice.eq(chars[k..k + from.len()], from) { from.len() } else { 0 }
+        },
+        .Spaces { to } => replace_all(chars, to) { k => space_run(chars, k) },
+        .DoubleSpaces { to } => replace_all(chars, to) { k =>
+            let end = k
+            while end < chars.len() && chars[end] == ' ' { end += 1 }
+            if end - k >= 2 { end - k } else { 0 }
+        },
+        .Precompiled(map) => map.apply(chars),
+        .Lowercase => {
+            let out: Vec<u32> = []
+            for c in chars { ucd_push_lowercase(mut out, c) }
+            out
+        },
+        .Nfc => nfc(chars),
+        .Strip { left, right } => {
+            let start = if left { space_run(chars, 0) } else { 0 }
+            let end = chars.len()
+            while right && end > start && ucd_is_whitespace(chars[end - 1]) { end -= 1 }
+            chars[start..end].to_vec()
+        },
+    }
+}
+
+fn Pipeline.normalize(p: Pipeline, span: str) -> Vec<u32> {
+    let chars = str_chars(span)
+    for step in p.steps { chars = apply_step(step, chars) }
+    chars
+}
+
+fn push_bytes_spelled(mut out: str, raw: str) {
+    for i in 0..raw.len() { out.push_scalar(byte_char(raw.byte(i))) }
+}
+
+/// Runs the pre-tokenizers from `depth` on over `text`, then the model on each piece.
+fn pre_tokenize(t: Tokenizer, p: Pipeline, depth: u64, text: str, mut out: Vec<u32>) {
+    if text.is_empty() { return }
+    if depth == p.pre.len() {
+        encode_piece(t, text, mut out)
+        return
+    }
+    let next = depth + 1
+    match p.pre[depth] {
+        .WhitespaceSplit => {
+            let start: u64 = 0
+            for (at, c) in text.char_indices() {
+                if ucd_is_whitespace(c) {
+                    pre_tokenize(t, p, next, text[start..at], mut out)
+                    start = at + std.text.scalar_len(text.byte(at))
+                }
+            }
+            pre_tokenize(t, p, next, text[start..text.len()], mut out)
+        },
+        .Metaspace { replacement, split } => {
+            let piece = ""
+            let first = char_at(text, 0)
+            if first != replacement && first != ' ' { piece.push_scalar(replacement) }
+            for c in text.chars() {
+                let mark = c == ' ' || c == replacement
+                if split && mark && !piece.is_empty() {
+                    pre_tokenize(t, p, next, piece, mut out)
+                    piece.clear()
+                }
+                piece.push_scalar(if mark { replacement } else { c })
+            }
+            pre_tokenize(t, p, next, piece, mut out)
+        },
+        .ByteLevel { add_prefix_space, pattern } => {
+            let raw = if add_prefix_space && !text.starts_with(" ") { " " } else { "" }
+            raw.push(text)
+            let piece = ""
+            let at: u64 = 0
+            if pattern is .Some(m) {
+                // The pattern covers any text, so there is nothing between matches.
+                for word in find_matches(m, raw) {
+                    piece.clear()
+                    push_bytes_spelled(mut piece, raw[word.lo..word.hi])
+                    pre_tokenize(t, p, next, piece, mut out)
+                    at = word.hi
+                }
+                piece.clear()
+            }
+            push_bytes_spelled(mut piece, raw[at..raw.len()])
+            pre_tokenize(t, p, next, piece, mut out)
+        },
+        .Split { pattern, merge_previous } => {
+            let at: u64 = 0
+            for found in find_matches(pattern, text) {
+                if !merge_previous {
+                    pre_tokenize(t, p, next, text[at..found.lo], mut out)
+                    at = found.lo
+                }
+                pre_tokenize(t, p, next, text[at..found.hi], mut out)
+                at = found.hi
+            }
+            pre_tokenize(t, p, next, text[at..text.len()], mut out)
+        },
+    }
+}

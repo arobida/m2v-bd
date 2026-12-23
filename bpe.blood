@@ -1,0 +1,175 @@
+namespace m2v_bd
+
+// BPE model, matching `tokenizers` 0.21.
+
+struct Bpe {
+    pipeline: Pipeline
+    /// Sorted by pair.
+    merges: Vec<Merge>
+    /// The id each merge makes, by rank.
+    merged: Vec<u32>
+    /// Neighboring unknown characters become one unk.
+    fuse_unk: bool
+    /// A piece that is in the vocab is that id, whatever the merges say.
+    ignore_merges: bool
+    /// Ids of the 256 `<0xXX>` pieces, under byte fallback.
+    byte_ids: Option<Vec<Option<u32>>>
+}
+
+@derive(Copy)
+struct Merge {
+    /// Left id << 32 | right id.
+    pair: u64
+    /// Position in the list; lower merges first.
+    rank: u32
+}
+
+fn pair_of(left: u32, right: u32) -> u64 { (left.to_u64() << 32) | right.to_u64() }
+
+/// The two sides of a merge, `["a", "b"]` or the older `"a b"`.
+fn merge_sides(item: std.json.Cursor) -> (str, str) fails { std.json.Bad, BadTokenizer } {
+    if item.kind()? == .Str {
+        let sides = item.as_str()?.split(" ")
+        if sides.len() != 2 { fail malformed("merge is not a pair") }
+        return (sides[0].clone(), sides[1].clone())
+    }
+    let parts = item
+    let count: u64 = 0
+    while parts.next_elem()? is .Some(_) { count += 1 }
+    if count != 2 { fail malformed("merge is not a pair") }
+    (item.index(0)?.as_str()?, item.index(1)?.as_str()?)
+}
+
+fn merge_id(vocab: VocabTable, piece: str) -> u32 fails { BadTokenizer } {
+    let .Some(id) = table_get(vocab, piece) else { fail malformed("merge token `$piece` is not in the vocab") }
+    id
+}
+
+fn json_flag(object: std.json.Cursor, key: str) -> bool fails { std.json.Bad, BadTokenizer } {
+    if json_opt(object, key)? is .Some(c) { c.as_bool()? } else { false }
+}
+
+/// The vocab, the unk id and the rest of a BPE model.
+fn parse_bpe(root: std.json.Cursor, model: std.json.Cursor) -> (VocabTable, u32, Model) fails { std.json.Bad, BadTokenizer } {
+    let pipeline = parse_pipeline(root)?
+    if json_opt(model, "dropout")? is .Some(_) { fail unsupported("BPE dropout") }
+    for key in ["continuing_subword_prefix", "end_of_word_suffix"] {
+        if json_opt(model, key)? is .Some(c) && !c.as_str()?.is_empty() { fail unsupported("BPE $key") }
+    }
+    let entries: Vec<VocabEntry> = []
+    let fields = json_required(model, "vocab")?
+    while fields.next_field()? is .Some(f) {
+        entries.push(VocabEntry { key: f.key_str()?, id: json_u32(f.value)? })
+    }
+    let vocab = table_new(move entries)
+    // Without an unk token, unknown characters are dropped.
+    let unk_id = NO_UNK
+    if json_opt(model, "unk_token")? is .Some(c) {
+        let .Some(id) = table_get(vocab, c.as_str()?) else { fail unsupported("unk_token is not in the vocab") }
+        unk_id = id
+    }
+
+    let merges: Vec<Merge> = []
+    let merged: Vec<u32> = []
+    let list = json_required(model, "merges")?
+    while list.next_elem()? is .Some(item) {
+        let (left, right) = merge_sides(item)?
+        let pair = pair_of(merge_id(vocab, left)?, merge_id(vocab, right)?)
+        left.push(right)
+        merges.push(Merge { pair, rank: merged.len().to_u32() })
+        merged.push(merge_id(vocab, left)?)
+    }
+    // A repeated pair keeps its last rank; see `table_new`.
+    merges.reverse()
+    merges.sort_by_key { m => m.pair }
+    merges.dedup_by { a, b => a.pair == b.pair }
+
+    let byte_ids: Option<Vec<Option<u32>>> = if json_flag(model, "byte_fallback")? { .Some(byte_piece_ids(vocab)) } else { .None }
+    let fuse_unk = json_flag(model, "fuse_unk")?
+    let ignore_merges = json_flag(model, "ignore_merges")?
+    (vocab, unk_id, .Bpe(Bpe { pipeline, merges, merged, fuse_unk, ignore_merges, byte_ids }))
+}
+
+fn Bpe.rank(b: Bpe, left: u32, right: u32) -> Option<u32> {
+    let pair = pair_of(left, right)
+    let i = b.merges.view_of().partition_point { m => m.pair < pair }
+    if i < b.merges.len() && b.merges[i].pair == pair { .Some(b.merges[i].rank) } else { .None }
+}
+
+/// The ids of the characters of `piece`, before any merge.
+fn bpe_symbols(t: Tokenizer, b: Bpe, piece: str) -> Vec<u32> {
+    let ids: Vec<u32> = []
+    let unk = false
+    for (at, _) in piece.char_indices() {
+        let c = piece[at..at + std.text.scalar_len(piece.byte(at))]
+        if table_get(t.vocab, c) is .Some(id) {
+            if unk { ids.push(t.unk_id) }
+            unk = false
+            ids.push(id)
+            continue
+        }
+        if b.byte_ids is .Some(byte_ids) {
+            let spelled = [id for i in 0..c.len() if byte_ids[c.byte(i).to_u64()] is .Some(id)]
+            if spelled.len() == c.len() {
+                // As in the reference, a pending unk lands after these.
+                for id in spelled { ids.push(id) }
+                continue
+            }
+        }
+        if t.unk_id == NO_UNK { continue }
+        if unk && !b.fuse_unk { ids.push(t.unk_id) }
+        unk = true
+    }
+    if unk { ids.push(t.unk_id) }
+    ids
+}
+
+/// A live symbol of the word, linked to its neighbors.
+@derive(Copy)
+struct Symbol {
+    id: u32
+    prev: Option<u64>
+    next: Option<u64>
+    /// Merged into the symbol on its left.
+    gone: bool
+}
+
+/// Queues the merge of the symbols at `at` and its right neighbor, if there is one.
+/// The heap pops its largest item, so keys are inverted: lowest rank, then leftmost.
+fn queue_merge(b: Bpe, symbols: [Symbol], at: u64, mut queue: std.BinaryHeap<u64>) {
+    let .Some(next) = symbols[at].next else { return }
+    if b.rank(symbols[at].id, symbols[next].id) is .Some(rank) { queue.push(~((rank.to_u64() << 32) | at)) }
+}
+
+fn bpe_piece(t: Tokenizer, b: Bpe, piece: str, mut out: Vec<u32>) {
+    if b.ignore_merges && table_get(t.vocab, piece) is .Some(id) {
+        out.push(id)
+        return
+    }
+    let ids = bpe_symbols(t, b, piece)
+    let n = ids.len()
+    let symbols: Vec<Symbol> = Vec.from_fn(n) { i => Symbol {
+        id: ids[i],
+        prev: if i > 0 { .Some(i - 1) } else { .None },
+        next: if i + 1 < n { .Some(i + 1) } else { .None },
+        gone: false,
+    } }
+    let queue = std.BinaryHeap.with_capacity<u64>(n)
+    for at in 0..n { queue_merge(b, symbols, at, mut queue) }
+    while queue.pop() is .Some(key) {
+        let at = ~key & 0xFFFFFFFF
+        let made = b.merged[~key >> 32]
+        if symbols[at].gone { continue }
+        let .Some(right) = symbols[at].next else { continue }
+        // Stale unless the pair now here still makes the same id.
+        let .Some(rank) = b.rank(symbols[at].id, symbols[right].id) else { continue }
+        if b.merged[rank.to_u64()] != made { continue }
+        symbols[at].id = made
+        symbols[at].next = symbols[right].next
+        symbols[right].gone = true
+        if symbols[right].next is .Some(after) { symbols[after].prev = .Some(at) }
+        if symbols[at].prev is .Some(before) { queue_merge(b, symbols, before, mut queue) }
+        queue_merge(b, symbols, at, mut queue)
+    }
+    for s in symbols { if !s.gone { out.push(s.id) } }
+}
