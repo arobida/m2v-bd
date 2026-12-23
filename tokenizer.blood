@@ -304,6 +304,25 @@ fn nfd(chars: [u32]) -> Vec<u32> {
     out
 }
 
+fn nfc(chars: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let starter: Option<u64> = .None
+    let last_class: u32 = 0
+    for c in nfd(chars) {
+        let class = ucd_combining_class(c)
+        if starter is .Some(s) && (s + 1 == out.len() || last_class < class) {
+            if ucd_compose(out[s], c) is .Some(composed) {
+                out[s] = composed
+                continue
+            }
+        }
+        if class == 0 { starter = .Some(out.len()) }
+        last_class = class
+        out.push(c)
+    }
+    out
+}
+
 fn normalize(bert: BertFlags, chars: [u32]) -> Vec<u32> {
     let staged: Vec<u32> = []
     for c in chars {

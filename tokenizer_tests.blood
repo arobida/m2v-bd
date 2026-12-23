@@ -157,7 +157,36 @@ test "sequence pre-tokenizers" {
     let single = Tokenizer.from_json(unigram_json(lower, "{\"type\":\"Sequence\",\"pretokenizers\":[$META]}", PIECES))?
     check_ids(single, "a  a", .None, [5, 1, 5])
     let swapped = "{\"type\":\"Sequence\",\"pretokenizers\":[$META,{\"type\":\"WhitespaceSplit\"}]}"
-    assert refusal(unigram_json(lower, swapped, PIECES)) == "unsupported tokenizer: pre_tokenizer Sequence is not (WhitespaceSplit +) Metaspace"
+    assert refusal(unigram_json(lower, swapped, PIECES)) == "unsupported tokenizer: pre_tokenizer Sequence is not (WhitespaceSplit +) Metaspace or ByteLevel"
+}
+
+test "nfc composes past marks of a lower class, and Hangul" {
+    assert nfc(str_chars("e\u{301}")) == str_chars("\u{e9}")
+    // The cedilla (202) does not block the acute (230); a second acute stays.
+    assert nfc(str_chars("e\u{327}\u{301}\u{301}")) == str_chars("\u{229}\u{301}\u{301}")
+    assert nfc(str_chars("q\u{323}\u{301}")) == str_chars("q\u{323}\u{301}")
+    assert nfc(str_chars("\u{1112}\u{1161}\u{11ab}")) == str_chars("\u{d55c}")
+    // A composition exclusion stays decomposed.
+    assert nfc(str_chars("\u{958}")) == str_chars("\u{915}\u{93c}")
+}
+
+test "ByteLevel encodes bytes, and needs no unk_id when every byte is a piece" {
+    let pre = r#"{"type":"Sequence","pretokenizers":[{"type":"ByteLevel","add_prefix_space":true,"trim_offsets":false,"use_regex":false}]}"#
+    let lower = r#"{"type":"Lowercase"}"#
+    let pieces: Vec<str> = []
+    for b in 0..256 {
+        let c = ""
+        c.push_scalar(byte_char(b.to_u8()))
+        pieces.push("[${std.json.encode(c)},-5]")
+    }
+    let alphabet = std.text.join(pieces, ",")
+    let t = Tokenizer.from_json(unigram_json(lower, pre, "\"vocab\":[$alphabet,[\"Ġa\",-1],[\"Ã©\",-1]]"))?
+    // A leading space is added once; "é" is the bytes C3 A9.
+    check_ids(t, "A\u{c9} a", .None, [256, 257, 256])
+    check_ids(t, " a\n\u{ad}", .None, [256, 10, 0xC2, 0xAD])
+    assert refusal(unigram_json(lower, pre, r#""vocab":[["a",0]]"#)) == "unsupported tokenizer: missing `unk_id`"
+    let regex = r#"{"type":"ByteLevel","add_prefix_space":true,"trim_offsets":false}"#
+    assert refusal(unigram_json(lower, regex, PIECES)) == "unsupported tokenizer: ByteLevel use_regex"
 }
 
 test "lstrip added token swallows the whitespace before it" {
@@ -219,7 +248,7 @@ test "precompiled charsmap, double spaces and nested sequences" {
 }
 
 test "unigram refuses what it cannot reproduce" {
-    assert refusal(unigram_json(r#"{"type":"NFC"}"#, META, PIECES)) == "unsupported tokenizer: normalizer `NFC`"
+    assert refusal(unigram_json(r#"{"type":"NFKC"}"#, META, PIECES)) == "unsupported tokenizer: normalizer `NFKC`"
     let short = "malformed tokenizer.json: precompiled_charsmap is truncated"
     assert refusal(unigram_json(precompiled(""), META, PIECES)) == short
     assert refusal(unigram_json(precompiled("CAAAAAAA"), META, PIECES)) == short

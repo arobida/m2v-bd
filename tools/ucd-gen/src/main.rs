@@ -35,7 +35,7 @@ fn table(name: &str, r: &[(u32, u32, u32)]) {
 }
 
 fn main() {
-    println!("// GENERATED, do not edit. Source: unicode-normalization-alignments 0.1.12 (NFD, combining class),");
+    println!("// GENERATED, do not edit. Source: unicode-normalization-alignments 0.1.12 (NFD, NFC, combining class),");
     println!("// unicode_categories 0.1.1 (Mn, Other, Punctuation), rustc 1.100.1 std (to_lowercase, is_whitespace).");
     println!("namespace m2v_bd\n");
 
@@ -52,6 +52,25 @@ fn main() {
     array("DECOMP_FROM", &from);
     array("DECOMP_AT", &at);
     array("DECOMP_TO", &to);
+
+    // Primary composites, sorted by first then second character. Hangul is algorithmic.
+    let seconds: std::collections::BTreeSet<char> = chars()
+        .filter(|&c| !(0xAC00..=0xD7A3).contains(&(c as u32)))
+        .flat_map(|c| std::iter::once(c).nfd().map(|(d, _)| d).skip(1).collect::<Vec<_>>())
+        .collect();
+    let (mut first, mut second, mut to) = (vec![], vec![], vec![]);
+    for a in chars() {
+        for &b in &seconds {
+            if let Some(c) = unicode_normalization_alignments::char::compose(a, b) {
+                first.push(a as u32);
+                second.push(b as u32);
+                to.push(c as u32);
+            }
+        }
+    }
+    array("COMP_FIRST", &first);
+    array("COMP_SECOND", &second);
+    array("COMP_TO", &to);
 
     let r = ranges(|c| ccc(c) as u32);
     table("CCC", &r);

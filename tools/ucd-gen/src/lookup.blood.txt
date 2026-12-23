@@ -60,3 +60,19 @@ pub fn ucd_push_decomposed(mut out: Vec<u32>, c: u32) {
         out.push(c)
     }
 }
+
+/// The primary composite of `a` then `b`, if there is one.
+pub fn ucd_compose(a: u32, b: u32) -> Option<u32> {
+    if a >= 0x1100 && a < 0x1113 && b >= 0x1161 && b < 0x1176 {
+        return .Some(0xAC00 + ((a - 0x1100) * 21 + (b - 0x1161)) * 28)
+    }
+    if a >= 0xAC00 && a <= 0xD7A3 && (a - 0xAC00) % 28 == 0 && b > 0x11A7 && b < 0x11C3 {
+        return .Some(a + (b - 0x11A7))
+    }
+    let n = ucd_upper(COMP_FIRST, a)
+    while n > 0 && COMP_FIRST[n - 1] == a {
+        n -= 1
+        if COMP_SECOND[n] == b { return .Some(COMP_TO[n]) }
+    }
+    .None
+}
