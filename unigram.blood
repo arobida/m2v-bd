@@ -6,6 +6,8 @@ namespace m2v_bd
 struct Unigram {
     steps: Vec<Step>
     metaspace: u32
+    /// Metaspace `split`: each replacement character starts a piece encoded on its own.
+    split: bool
     /// By id.
     scores: Vec<f64>
     unk_score: f64
@@ -251,7 +253,7 @@ fn unigram_step(norm: std.json.Cursor) -> Step fails { std.json.Bad, BadTokenize
 /// The vocab, the unk id and the rest of a Unigram model.
 fn parse_unigram(root: std.json.Cursor, model: std.json.Cursor) -> (VocabTable, u32, Model) fails { std.json.Bad, BadTokenizer, std.Malformed } {
     let norm = json_required(root, "normalizer")?
-    let metaspace = metaspace_replacement(json_required(root, "pre_tokenizer")?)?
+    let (metaspace, split) = metaspace_config(json_required(root, "pre_tokenizer")?)?
     let steps: Vec<Step> = []
     push_steps(norm, mut steps)?
     let berts: u64 = 0
@@ -268,13 +270,12 @@ fn parse_unigram(root: std.json.Cursor, model: std.json.Cursor) -> (VocabTable, 
     let byte_fallback = false
     if json_field(model, "byte_fallback")? is .Some(c) { byte_fallback = c.as_bool()? }
     let byte_ids: Option<Vec<Option<u32>>> = if byte_fallback { .Some(byte_piece_ids(vocab)) } else { .None }
-    (vocab, unk_id, .Unigram(Unigram { steps, metaspace, scores, unk_score: lowest - 10.0, byte_ids }))
+    (vocab, unk_id, .Unigram(Unigram { steps, metaspace, split, scores, unk_score: lowest - 10.0, byte_ids }))
 }
 
-/// The replacement character of the one accepted Metaspace configuration.
-fn metaspace_replacement(pre: std.json.Cursor) -> u32 fails { std.json.Bad, BadTokenizer } {
+/// The replacement character and `split` (on by default) of a Metaspace that always prepends.
+fn metaspace_config(pre: std.json.Cursor) -> (u32, bool) fails { std.json.Bad, BadTokenizer } {
     if json_required(pre, "type")?.as_str()? != "Metaspace" { fail unsupported("Unigram pre_tokenizer is not Metaspace") }
-    if json_required(pre, "split")?.as_bool()? { fail unsupported("Metaspace split") }
     if json_opt(pre, "prepend_scheme")? is .Some(c) {
         if c.as_str()? != "always" { fail unsupported("Metaspace prepend_scheme other than always") }
     }
@@ -283,7 +284,8 @@ fn metaspace_replacement(pre: std.json.Cursor) -> u32 fails { std.json.Bad, BadT
     }
     let chars = str_chars(json_required(pre, "replacement")?.as_str()?)
     if chars.len() != 1 { fail unsupported("Metaspace replacement is not one character") }
-    chars[0]
+    let split = if json_opt(pre, "split")? is .Some(c) { c.as_bool()? } else { true }
+    (chars[0], split)
 }
 
 // --- encoding ----------------------------------------------------------------
@@ -341,7 +343,14 @@ fn unigram_span(t: Tokenizer, u: Unigram, span: str, mut out: Vec<u32>) {
     if chars.is_empty() { return }
     let text = ""
     if chars[0] != u.metaspace && chars[0] != ' ' { text.push_scalar(u.metaspace) }
-    for c in chars { text.push_scalar(if c == ' ' { u.metaspace } else { c }) }
+    for c in chars {
+        let mark = c == ' ' || c == u.metaspace
+        if u.split && mark && !text.is_empty() {
+            viterbi(t, u, text, mut out)
+            text.clear()
+        }
+        text.push_scalar(if mark { u.metaspace } else { c })
+    }
     viterbi(t, u, text, mut out)
 }
 
