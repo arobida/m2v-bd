@@ -1,0 +1,163 @@
+namespace m2v_bd
+
+/// `pool_exponent` of a config that does not set one.
+const DEFAULT_POOL_EXPONENT: f64 = 0.7
+
+/// Encodes texts into sparse vectors over the vocabulary. Each token has a sparse code, a row of a
+/// square CSR matrix; `diagonal` is each token's own value in its code.
+pub struct SparseModel {
+    priv tokenizer: Tokenizer,
+    priv indptr: Vec<u64>,
+    priv indices: Vec<u64>,
+    priv data: Vec<f32>,
+    priv diagonal: Vec<f32>,
+    priv max_length: Option<u64>,
+    priv k1: f32,
+    priv saturation: f32,
+    priv norm_coefficient: f32,
+    priv length_exponent: f32,
+    priv pool_exponent: f32,
+}
+
+/// The nonzero columns of a vector, in increasing order, and their values.
+pub struct SparseRow { indices: Vec<u64>, values: Vec<f32> }
+
+/// A number from a config that `model_config` has accepted; a repeated key keeps its last value.
+priv fn config_number(config: [u8], key: str) -> Option<f64> fails { ModelError, std.json.Bad } {
+    let found: Option<f64> = .None
+    let root = std.json.Cursor.new(config)
+    if root.kind()? != .Object { return .None }
+    while root.next_field()? is .Some(f) {
+        if f.key_str()? == key {
+            found = .None
+            let kind = f.value.kind()?
+            if kind == .Number {
+                found = .Some(f.value.as_f64()?)
+            } else if kind != .Null {
+                fail model_error("invalid $key in config.json")
+            }
+        }
+    }
+    found
+}
+
+priv fn finite_f32(key: str, value: Option<f64>) -> f32 fails { ModelError } {
+    let .Some(v) = value else { fail model_error("config.json has no $key") }
+    let x = v.to_f32()
+    if !std.f32.is_finite(x) { fail model_error("$key must be finite as a 32-bit float") }
+    x
+}
+
+priv fn sparse_tensor(file: SafeTensors, name: str) -> Tensor fails { ModelError } {
+    let .Some(t) = file.find(name) else { fail model_error("$name not found") }
+    t
+}
+
+priv fn sparse_load(move tokenizer: Tokenizer, file: SafeTensors, model: [u8], config: [u8], max_length: Option<u64>) -> SparseModel fails { ModelError, SafetensorsError, std.json.Bad } {
+    let indptr = sparse_tensor(file, "embeddings.indptr")?.to_u64(model)?
+    let indices = sparse_tensor(file, "embeddings.indices")?.to_u64(model)?
+    let data = sparse_tensor(file, "embeddings.data")?.to_f32(model)?
+
+    if indptr.is_empty() || indptr[0] != 0 { fail model_error("embeddings.indptr must start at 0") }
+    let rows = indptr.len() - 1
+    for i in 0..rows {
+        if indptr[i] > indptr[i + 1] { fail model_error("embeddings.indptr must not decrease") }
+    }
+    if indptr[rows] != indices.len() || indices.len() != data.len() {
+        fail model_error("embeddings.indptr ends at ${indptr[rows]}, but there are ${indices.len()} indices and ${data.len()} values")
+    }
+    let tokens = tokenizer.id_bound()
+    if tokens > rows { fail model_error("the tokenizer has $tokens tokens, but the sparse embeddings have $rows rows") }
+    for column in indices {
+        if column >= rows { fail model_error("embeddings.indices has column $column, but there are $rows rows") }
+    }
+    for x in data {
+        if !std.f32.is_finite(x) || x < 0.0 { fail model_error("embeddings.data must be finite and non-negative") }
+    }
+
+    let diagonal: Vec<f32> = Vec.filled(rows, 0.0)
+    for row in 0..rows {
+        for k in indptr[row]..indptr[row + 1] {
+            if indices[k] == row { diagonal[row] += data[k] }
+        }
+    }
+
+    let k1 = finite_f32("k1", config_number(config, "k1")?)?
+    if k1 < 0.0 { fail model_error("k1 must not be negative") }
+    SparseModel {
+        tokenizer,
+        indptr,
+        indices,
+        data,
+        diagonal,
+        max_length,
+        k1,
+        saturation: finite_f32("k1", .Some(k1.to_f64() + 1.0))?,
+        norm_coefficient: finite_f32("norm_coefficient", config_number(config, "norm_coefficient")?)?,
+        length_exponent: finite_f32("length_exponent", config_number(config, "length_exponent")?)?,
+        pool_exponent: finite_f32("pool_exponent", .Some(config_number(config, "pool_exponent")? ?? DEFAULT_POOL_EXPONENT))?,
+    }
+}
+
+/// The distinct tokens of `text`, in increasing order, with their counts.
+priv fn token_counts(m: SparseModel, text: str) -> Vec<(u64, f32)> {
+    let ids = m.tokenizer.tokenize(text, m.max_length)
+    ids.sort()
+    let counts: Vec<(u64, f32)> = []
+    let at: u64 = 0
+    while at < ids.len() {
+        let end = at + 1
+        while end < ids.len() && ids[end] == ids[at] { end += 1 }
+        counts.push((ids[at].to_u64(), (end - at).to_f32()))
+        at = end
+    }
+    counts
+}
+
+/// The square root of each distinct token's count, times its weight.
+pub fn SparseModel.encode_query(m: SparseModel, text: str) -> SparseRow {
+    let row = SparseRow { indices: [], values: [] }
+    for (id, count) in token_counts(m, text) {
+        let own = m.diagonal[id]
+        let weight: f32 = if own > 0.0 { std.f32.pow(own, m.norm_coefficient) } else { 0.0 }
+        let value = std.f32.sqrt(count) * weight
+        if value > 0.0 {
+            row.indices.push(id)
+            row.values.push(value)
+        }
+    }
+    row
+}
+
+/// The summed codes of the tokens, normalized by length and saturated as in BM25.
+pub fn SparseModel.encode_document(m: SparseModel, text: str) -> SparseRow {
+    let parts: Vec<(u64, f32)> = []
+    let length: f32 = 0.0
+    for (id, count) in token_counts(m, text) {
+        length += count * m.diagonal[id]
+        for k in m.indptr[id]..m.indptr[id + 1] { parts.push((m.indices[k], count * m.data[k])) }
+    }
+    let length_norm = std.f32.pow(std.f32.max(length, 1.0), -m.length_exponent)
+    // The sort is stable, so each column adds up in token order, as upstream does.
+    parts.sort_by_key { p => p.0 }
+
+    let row = SparseRow { indices: [], values: [] }
+    let at: u64 = 0
+    while at < parts.len() {
+        let column = parts[at].0
+        let sum: f32 = 0.0
+        while at < parts.len() && parts[at].0 == column {
+            sum += parts[at].1
+            at += 1
+        }
+        if sum > 0.0 {
+            let weight = std.f32.pow(sum, m.pool_exponent) * length_norm
+            let value: f32 = if weight > 0.0 { m.saturation / (1.0 + m.k1 / weight) } else { 0.0 }
+            if value > 0.0 {
+                row.indices.push(column)
+                row.values.push(value)
+            }
+        }
+    }
+    row
+}

@@ -46,7 +46,8 @@ priv fn md_i8() -> MdTensor { md_t("embeddings", "I8", "[4,2]", 1, [9, 9, 3, 4, 
 
 priv fn md_load(tensors: [MdTensor], config: str) -> StaticModel fails { ModelError } {
     let file = md_file(tensors)
-    StaticModel.from_bytes(std.bytes.of_str(MD_TOK), file, std.bytes.of_str(config))?
+    let .Dense(m) = Encoder.from_bytes(std.bytes.of_str(MD_TOK), file, std.bytes.of_str(config), false)? else { fail model_error("not a dense model") }
+    m
 }
 
 priv fn md_is(m: StaticModel, text: str, x: f32, y: f32) {
@@ -128,7 +129,6 @@ test "mapping i32 and i64, short mapping falls back to the token id" {
 
 test "validation failures" {
     md_bad([md_f32("other", "[1]", [1.0])], "{}", "embeddings tensor not found")
-    md_bad([md_t("embeddings.indptr", "I64", "[1]", 8, [0])], "{}", "sparse models are not supported")
     md_bad([md_f32("embeddings", "[8]", [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])], "{}", "not 2-D")
     md_bad([md_f32("embeddings", "[4,0]", [])], "{}", "greater than 0")
     md_bad([md_t("embeddings", "F64", "[4,1]", 8, [0, 0, 0, 0])], "{}", "unsupported tensor dtype")
@@ -156,9 +156,9 @@ test "bad files fail" {
     for i in 0..2 {
         try {
             if i == 0 {
-                let _ = StaticModel.from_bytes(junk, good.clone(), cfg)?
+                let _ = Encoder.from_bytes(junk, good.clone(), cfg, false)?
             } else {
-                let _ = StaticModel.from_bytes(tok, std.slice.to_vec(junk), cfg)?
+                let _ = Encoder.from_bytes(tok, std.slice.to_vec(junk), cfg, false)?
             }
             assert false
         } catch {

@@ -5,6 +5,8 @@ test "parses options in any position" {
     let .Encode { input, model, output, single } = parse_args(args)? else { assert false; return }
     assert input == "hi" && model == "-model" && !single
     assert output == Option.Some("out.json")
+    let .Encode { query, .. } = parse_args(["encode", "--query", "a", "b"])? else { assert false; return }
+    assert query
 }
 
 test "refuses bad usage" {
@@ -12,7 +14,7 @@ test "refuses bad usage" {
     for args in bad { assert (try parse_args(args)).is_err() }
 }
 
-priv fn all_batches(m: StaticModel, texts: [str], single: bool, json: bool) -> str needs { std.tasks.Tasks } fails { std.Malformed } {
+priv fn all_batches(m: Encoder, texts: [str], single: bool, json: bool) -> str needs { std.tasks.Tasks } fails { std.Malformed } {
     let out: str = ""
     let at: u64 = 0
     while at == 0 || at < texts.len() {
@@ -23,7 +25,8 @@ priv fn all_batches(m: StaticModel, texts: [str], single: bool, json: bool) -> s
 }
 
 test "prints vectors as Rust's pretty debug format" {
-    let m = md_load([md_emb()], r#"{"normalize":false}"#)?
+    let dense = md_load([md_emb()], r#"{"normalize":false}"#)?
+    let m = Encoder.Dense(dense.clone())
     provide { std.tasks.PoolTasks } {
         assert all_batches(m, ["a"], true, false)? == "[\n    3.0,\n    4.0,\n]\n"
         assert all_batches(m, ["a", "b"], false, false)? == "[\n    [\n        3.0,\n        4.0,\n    ],\n    [\n        1.0,\n        0.0,\n    ],\n]\n"
@@ -32,12 +35,13 @@ test "prints vectors as Rust's pretty debug format" {
 }
 
 test "batches join into the JSON std.json writes" {
-    let m = md_load([md_emb()], r#"{"normalize":false}"#)?
+    let dense = md_load([md_emb()], r#"{"normalize":false}"#)?
+    let m = Encoder.Dense(dense.clone())
     let words: [str; 3] = ["a", "b", "c"]
     provide { std.tasks.PoolTasks } {
         for n in [0u64, 1, BATCH - 1, BATCH, BATCH + 1, 2 * BATCH + 5] {
             let texts: Vec<str> = Vec.from_fn(n) { i => words[i % 3].clone() }
-            let rows = [m.encode(text) for text in texts]
+            let rows = [dense.encode(text) for text in texts]
             assert all_batches(m, texts, false, true)? == std.json.encode(rows)
         }
         assert all_batches(m, ["a"], true, true)? == "[3.0,4.0]"

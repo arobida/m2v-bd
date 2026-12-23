@@ -3,8 +3,8 @@ namespace m2v_bd
 const USAGE: str = """
 Model2Vec CLI
 
-Usage: m2v_bd encode [-o FILE] [--] <INPUT> <MODEL>
-       m2v_bd encode-single [-o FILE] [--] <SENTENCE> <MODEL>
+Usage: m2v_bd encode [-o FILE] [--query] [--] <INPUT> <MODEL>
+       m2v_bd encode-single [-o FILE] [--query] [--] <SENTENCE> <MODEL>
 
 encode         Embed a text, or each line of a file if INPUT is an existing path
 encode-single  Embed a single sentence
@@ -13,6 +13,7 @@ MODEL is a local model folder or a Hugging Face repo ID.
 
 Options:
   -o, --output FILE  Write the embeddings to FILE as JSON
+  --query            Encode search queries, not documents (sparse models only)
   -h, --help         Print help
   -V, --version      Print version
 
@@ -23,7 +24,7 @@ pub struct BadUsage { message: str }
 pub enum Command {
     Help,
     Version,
-    Encode { input: str, model: str, output: Option<str>, single: bool },
+    Encode { input: str, model: str, output: Option<str>, single: bool, query: bool },
 }
 
 pub fn parse_args(args: [str]) -> Command fails { BadUsage } {
@@ -35,6 +36,7 @@ pub fn parse_args(args: [str]) -> Command fails { BadUsage } {
 
     let words: Vec<str> = []
     let output: Option<str> = .None
+    let query = false
     let options = true
     let i: u64 = 1
     while i < args.len() {
@@ -46,6 +48,8 @@ pub fn parse_args(args: [str]) -> Command fails { BadUsage } {
             options = false
         } else if a == "-h" || a == "--help" {
             return .Help
+        } else if a == "--query" {
+            query = true
         } else if a == "-o" || a == "--output" {
             if i == args.len() { fail BadUsage { message: "$a needs a file name" } }
             output = .Some(args[i].clone())
@@ -57,7 +61,7 @@ pub fn parse_args(args: [str]) -> Command fails { BadUsage } {
         }
     }
     if words.len() != 2 { fail BadUsage { message: "$verb takes a text and a model" } }
-    .Encode { input: words[0].clone(), model: words[1].clone(), output, single: verb == "encode-single" }
+    .Encode { input: words[0].clone(), model: words[1].clone(), output, single: verb == "encode-single", query }
 }
 
 /// One vector as Rust's `{:#?}` prints it, `pad` spaces deep.
@@ -100,14 +104,30 @@ priv fn debug_row(row: Vec<f32>, pad: str) -> std.bytes.Bytes {
     out
 }
 
+priv fn sparse_row(row: SparseRow) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"indices\":[")
+    for i in 0..row.indices.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str("${row.indices[i]}")
+    }
+    out.push_str("],\"values\":")
+    out.push_bytes(json_row(row.values))
+    out.push_byte('}')
+    out
+}
+
 /// The output for the `BATCH` texts from `at`; all batches in order make the whole output, which
-/// is JSON or what Rust's `{:#?}` prints.
-pub fn batch_text(m: StaticModel, texts: [str], at: u64, single: bool, json: bool) -> std.bytes.Bytes needs { std.tasks.Tasks } {
+/// is JSON or, for dense vectors, what Rust's `{:#?}` prints.
+pub fn batch_text(m: Encoder, texts: [str], at: u64, single: bool, json: bool) -> std.bytes.Bytes needs { std.tasks.Tasks } {
     let end = std.num.min(at + BATCH, texts.len())
     let pad: str = if single { "" } else { "    " }
     let rows = std.tasks.par_map_dynamic(texts[at..end], CHUNK) { text =>
-        let row = m.encode(text)
-        if json { json_row(row) } else { debug_row(row, pad) }
+        match m {
+            .Dense(d) => if json { json_row(d.encode(text)) } else { debug_row(d.encode(text), pad) },
+            .Query(s) => sparse_row(s.encode_query(text)),
+            .Document(s) => sparse_row(s.encode_document(text)),
+        }
     }
     let out = std.bytes.Bytes.new()
     if !single && at == 0 { out.push_str(if json || texts.is_empty() { "[" } else { "[\n" }) }
@@ -124,7 +144,7 @@ pub fn batch_text(m: StaticModel, texts: [str], at: u64, single: bool, json: boo
 }
 
 /// Replaces `path` only once every batch is written.
-priv fn write_json(path: str, m: StaticModel, texts: [str], single: bool) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn write_json(path: str, m: Encoder, texts: [str], single: bool) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     // As `Fs.write`: a new file is private, a replaced one keeps its permissions.
     let mode: u32 = 0o600
     if std.sys.Fs.exists(path)? {
@@ -147,23 +167,26 @@ priv fn write_json(path: str, m: StaticModel, texts: [str], single: bool) needs 
     std.sys.AtomicFile.commit_durable(move file, .Stable)?
 }
 
-priv fn run_encode(input: str, model: str, output: Option<str>, single: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { ModelError, std.sys.IoError, std.Malformed } {
+priv fn run_encode(input: str, model: str, output: Option<str>, single: bool, query: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { ModelError, std.sys.IoError, std.Malformed } {
     let texts: Vec<str> = if !single && present(input) { std.sys.Fs.read_text(input)?.lines() } else { [input.clone()] }
     let files = resolve_model_files(model)?
-    let m = StaticModel.from_bytes(
+    let m = Encoder.from_bytes(
         std.sys.Fs.read(files.tokenizer)?,
         std.sys.Fs.read(files.model)?,
         std.sys.Fs.read(files.config)?,
+        query,
     )?
     if output is .Some(path) {
         write_json(path, m, texts, single)?
     } else {
         let out = std.io.StdoutWriter.new()
+        let json = !(m is .Dense(_))
         let at: u64 = 0
         while at == 0 || at < texts.len() {
-            std.io.StdoutWriter.write_bytes(mut out, batch_text(m, texts, at, single, false))?
+            std.io.StdoutWriter.write_bytes(mut out, batch_text(m, texts, at, single, json))?
             at += BATCH
         }
+        if json { std.io.StdoutWriter.write_bytes(mut out, std.bytes.of_str("\n"))? }
         std.io.StdoutWriter.finish(move out)?
     }
 }
@@ -174,7 +197,7 @@ pub fn main() -> u8 {
             match parse_args(std.os.args())? {
                 .Help => std.sys.Stdio.write_out(USAGE)?,
                 .Version => std.sys.Stdio.write_out("m2v_bd 0.1.0\n")?,
-                .Encode { input, model, output, single } => run_encode(input, model, output, single)?,
+                .Encode { input, model, output, single, query } => run_encode(input, model, output, single, query)?,
             }
             0
         } catch {

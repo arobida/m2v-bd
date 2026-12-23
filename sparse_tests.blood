@@ -1,0 +1,80 @@
+namespace m2v_bd
+
+priv const SP_CFG: str = r#"{"max_length":64,"k1":0.0,"norm_coefficient":2.0,"length_exponent":1.0}"#
+
+/// Codes over [UNK], a, b, c: a = {a: 2, c: 1}, b = {b: 4}, c = {a: 1, c: 0}.
+priv fn sp_codes(indptr: [u64], indices: [u64], data: [f32]) -> Vec<MdTensor> {
+    [
+        md_t("embeddings.indptr", "I64", "[${indptr.len()}]", 8, indptr),
+        md_t("embeddings.indices", "I32", "[${indices.len()}]", 4, indices),
+        md_f32("embeddings.data", "[${data.len()}]", data),
+    ]
+}
+
+priv fn sp_good() -> Vec<MdTensor> { sp_codes([0, 0, 2, 3, 5], [1, 3, 2, 1, 3], [2.0, 1.0, 4.0, 1.0, 0.0]) }
+
+priv fn sp_load(tensors: [MdTensor], config: str, query: bool) -> Encoder fails { ModelError } {
+    Encoder.from_bytes(std.bytes.of_str(MD_TOK), md_file(tensors), std.bytes.of_str(config), query)?
+}
+
+priv fn sp_bad(tensors: [MdTensor], config: str, needle: str) {
+    try {
+        let _ = sp_load(tensors, config, false)?
+        assert false
+    } catch {
+        ModelError { message } => assert dbg(message).contains(needle),
+    }
+}
+
+test "queries weigh each distinct token by its own code" {
+    let .Query(m) = sp_load(sp_good(), SP_CFG, true)? else { assert false; return }
+    let row = m.encode_query("b a a a a c zzz")
+    // sqrt(4) * 2^2 and sqrt(1) * 4^2; c has no weight of its own.
+    assert row.indices == [1u64, 2] && row.values == [8.0f32, 16.0]
+    assert m.encode_query("").indices.is_empty()
+}
+
+test "documents pool, normalize and saturate" {
+    let .Document(flat) = sp_load(sp_good(), SP_CFG, false)? else { assert false; return }
+    // With k1 = 0 every positive weight saturates to 1.
+    let row = flat.encode_document("a c b")
+    assert row.indices == [1u64, 2, 3] && row.values == [1.0f32, 1.0, 1.0]
+    assert flat.encode_document("zzz").indices.is_empty()
+
+    let cfg = r#"{"k1":1.0,"norm_coefficient":2,"length_exponent":1,"pool_exponent":2,"k1":3.0}"#
+    let .Document(m) = sp_load(sp_good(), cfg, false)? else { assert false; return }
+    // Length 2 + 2 = 4: a = 4^2 / 4 = 4 and c = 2^2 / 4 = 1, then 4w / (w + 3).
+    let two = m.encode_document("a a")
+    assert two.indices == [1u64, 3] && two.values == [4.0f32 / 1.75, 1.0]
+
+    let .Document(unset) = sp_load(sp_good(), r#"{"k1":1,"norm_coefficient":2,"length_exponent":1}"#, false)? else { assert false; return }
+    let .Document(set) = sp_load(sp_good(), r#"{"k1":1,"norm_coefficient":2,"length_exponent":1,"pool_exponent":0.7}"#, false)? else { assert false; return }
+    assert unset.encode_document("a a").values == set.encode_document("a a").values
+}
+
+test "sparse rows print as JSON" {
+    let m = sp_load(sp_good(), SP_CFG, false)?
+    provide { std.tasks.PoolTasks } {
+        assert all_batches(m, ["a", ""], false, true)? == r#"[{"indices":[1,3],"values":[1.0,1.0]},{"indices":[],"values":[]}]"#
+    }
+}
+
+test "refuses bad sparse models" {
+    assert (try sp_load([md_emb()], "{}", true)).is_err()
+    let good = sp_good()
+    sp_bad(good[0..2], SP_CFG, "embeddings.data not found")
+    sp_bad(sp_codes([], [], []), SP_CFG, "start at 0")
+    sp_bad(sp_codes([1, 1, 1, 1, 1], [0], [1.0]), SP_CFG, "start at 0")
+    sp_bad(sp_codes([0, 2, 1, 2, 2], [0, 1], [1.0, 1.0]), SP_CFG, "must not decrease")
+    sp_bad(sp_codes([0, 0, 0, 0, 3], [0, 1], [1.0, 1.0]), SP_CFG, "ends at 3")
+    sp_bad(sp_codes([0, 0, 0, 0, 2], [0, 1], [1.0]), SP_CFG, "1 values")
+    sp_bad(sp_codes([0, 0, 0, 1], [0], [1.0]), SP_CFG, "has 4 tokens")
+    sp_bad(sp_codes([0, 0, 0, 0, 1], [4], [1.0]), SP_CFG, "column 4")
+    sp_bad(sp_codes([0, 0, 0, 0, 1], [0], [-1.0]), SP_CFG, "non-negative")
+    sp_bad(sp_codes([0, 0, 0, 0, 1], [0], [1.0 / 0.0]), SP_CFG, "finite")
+    sp_bad(good, "{}", "no k1")
+    sp_bad(good, r#"{"k1":"1"}"#, "invalid k1")
+    sp_bad(good, r#"{"k1":-1}"#, "negative")
+    sp_bad(good, r#"{"k1":1e39}"#, "finite")
+    sp_bad(good, r#"{"k1":1,"norm_coefficient":null}"#, "no norm_coefficient")
+}
