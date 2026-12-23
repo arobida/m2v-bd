@@ -27,6 +27,9 @@ pub fn ucd_is_other(c: u32) -> bool { ucd_in(OTHER_LO, OTHER_HI, c) }
 
 pub fn ucd_is_punctuation(c: u32) -> bool { ucd_in(PUNCT_LO, PUNCT_HI, c) }
 
+/// The regex class `\w`.
+pub fn ucd_is_word(c: u32) -> bool { ucd_in(WORD_LO, WORD_HI, c) }
+
 pub fn ucd_is_whitespace(c: u32) -> bool { ucd_in(SPACE_LO, SPACE_HI, c) }
 
 /// Appends the full lowercase mapping of `c`.

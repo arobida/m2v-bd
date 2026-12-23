@@ -36,7 +36,7 @@ fn table(name: &str, r: &[(u32, u32, u32)]) {
 
 fn main() {
     println!("// GENERATED, do not edit. Source: unicode-normalization-alignments 0.1.12 (NFD, NFC, combining class),");
-    println!("// unicode_categories 0.1.1 (Mn, Other, Punctuation), rustc 1.100.1 std (to_lowercase, is_whitespace).");
+    println!("// unicode_categories 0.1.1 (Mn, Other, Punctuation), regex 1.11.1 (word), rustc 1.100.1 std (to_lowercase, is_whitespace).");
     println!("namespace m2v_bd\n");
 
     let (mut from, mut at, mut to) = (vec![], vec![], vec![]);
@@ -78,6 +78,8 @@ fn main() {
     table("MARK", &ranges(|c| c.is_mark_nonspacing() as u32));
     table("OTHER", &ranges(|c| c.is_other() as u32));
     table("PUNCT", &ranges(|c| c.is_punctuation() as u32));
+    let word = regex::Regex::new(r"^\w$").unwrap();
+    table("WORD", &ranges(|c| word.is_match(c.encode_utf8(&mut [0; 4])) as u32));
     table("SPACE", &ranges(|c| c.is_whitespace() as u32));
 
     let (mut from, mut to) = (vec![], vec![]);

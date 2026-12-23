@@ -79,8 +79,8 @@ test "unsupported and malformed input fail" {
     let other = r#"{"type":"Whitespace"}"#
     assert refusal(json_with(NORM, other, "[]", "100")).starts_with("unsupported tokenizer")
     assert refusal(json_with("null", PRE, "[]", "100")).starts_with("unsupported tokenizer")
-    let flagged = r#"[{"content":"x","single_word":true,"lstrip":false,"rstrip":false,"normalized":false}]"#
-    assert refusal(json_with(NORM, PRE, flagged, "100")).starts_with("unsupported tokenizer")
+    let empty = r#"[{"content":"","single_word":false,"lstrip":false,"rstrip":false,"normalized":false}]"#
+    assert refusal(json_with(NORM, PRE, empty, "100")) == "unsupported tokenizer: empty added token"
     assert refusal(json_with(NORM, PRE, "null", "100")).starts_with("malformed")
     assert refusal(json_with(NORM, PRE, "[]", "-1")).starts_with("malformed")
     assert refusal(std.bytes.of_str("")).starts_with("malformed")
@@ -189,14 +189,50 @@ test "ByteLevel encodes bytes, and needs no unk_id when every byte is a piece" {
     assert refusal(unigram_json(lower, regex, PIECES)) == "unsupported tokenizer: ByteLevel use_regex"
 }
 
-test "lstrip added token swallows the whitespace before it" {
-    let flags = r#""single_word":false,"rstrip":false,"normalized":false"#
-    let added = "\"added_tokens\":[{\"content\":\"xy\",\"lstrip\":true,$flags},{\"content\":\"cd\",\"lstrip\":false,$flags}]"
-    let plain = std.text.from_utf8(unigram_json(r#"{"type":"Replace","pattern":{"String":"!"},"content":"!"}"#, META, PIECES))?
-    let t = Tokenizer.from_json(std.bytes.of_str(plain.replace(r#""added_tokens":[]"#, added)))?
+/// `flags` lists the flags that are on.
+fn added_json(content: str, flags: str) -> str {
+    let out = "{\"content\":${std.json.encode(content)}"
+    for f in ["normalized", "single_word", "lstrip", "rstrip", "special"] { out.push(",\"$f\":${flags.contains(f)}") }
+    out.push("}")
+    out
+}
+
+fn with_added(normalizer: str, added: Vec<str>) -> Vec<u8> fails { std.Malformed } {
+    let plain = std.text.from_utf8(unigram_json(normalizer, META, PIECES))?
+    std.bytes.of_str(plain.replace(r#""added_tokens":[]"#, "\"added_tokens\":[${std.text.join(added, ",")}]"))
+}
+
+test "added tokens strip the whitespace around them" {
+    let same = r#"{"type":"Replace","pattern":{"String":"!"},"content":"!"}"#
+    let t = Tokenizer.from_json(with_added(same, [added_json("xy", "lstrip"), added_json("cd", ""), added_json("zz", "rstrip")])?)?
     check_ids(t, "a \u{3000} xy", .None, [5, 7])
     check_ids(t, "a cd", .None, [5, 1, 10])
     check_ids(t, "  xy xy", .None, [7, 7])
+    check_ids(t, "a zz \u{3000} a", .None, [5, 1, 11, 5])
+    check_ids(t, "zz  xy", .None, [11, 7])
+}
+
+test "single_word added token" {
+    let same = r#"{"type":"Replace","pattern":{"String":"!"},"content":"!"}"#
+    let t = Tokenizer.from_json(with_added(same, [added_json("cd", "single_word")])?)?
+    check_ids(t, "cd", .None, [10])
+    check_ids(t, "-cd-", .None, [1, 10, 1])
+    // Next to a letter, "_" or a combining mark the text is tokenized as usual.
+    let plain = Tokenizer.from_json(unigram_json(same, META, PIECES))?
+    for joined in ["acd", "cda", "_cd", "cd\u{301}", "\u{e9}cd"] {
+        assert t.tokenize(joined, .None) == plain.tokenize(joined, .None)
+    }
+}
+
+test "normalized added tokens match the normalized text" {
+    let lower = r#"{"type":"Lowercase"}"#
+    let t = Tokenizer.from_json(with_added(lower, [added_json("XY", "normalized"), added_json("xy", "normalized special"), added_json("Q!", "")])?)?
+    // Both normalize to "xy": the special one wins. "Q!" is matched on the raw text only.
+    check_ids(t, "aXya", .None, [5, 7, 5])
+    check_ids(t, "Q!", .None, [12])
+    assert !t.tokenize("q!", .None).contains(12)
+    let strip = r#"{"type":"Strip","strip_left":true,"strip_right":true}"#
+    assert refusal(with_added(strip, [added_json(" ", "normalized")])?) == "unsupported tokenizer: added token that normalizes to nothing"
 }
 
 test "unigram byte fallback spells an unknown run, repeated pieces keep the last id" {

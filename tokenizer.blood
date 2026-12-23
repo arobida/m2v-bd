@@ -17,7 +17,6 @@ struct VocabEntry {
 /// Distinct entries sorted by key bytes. Binary search instead of a hash map: keys are untrusted.
 struct VocabTable {
     entries: Vec<VocabEntry>
-    max_len: u64
 }
 
 /// A duplicated key keeps its last value.
@@ -26,9 +25,7 @@ fn table_new(move entries: Vec<VocabEntry>) -> VocabTable {
     entries.reverse()
     entries.sort_by { a, b => std.text.cmp(a.key, b.key) }
     entries.dedup_by { a, b => a.key == b.key }
-    let max_len: u64 = 0
-    for e in entries { max_len = std.num.max(max_len, e.key.len()) }
-    VocabTable { entries, max_len }
+    VocabTable { entries }
 }
 
 fn table_get(t: VocabTable, key: [u8]) -> Option<u32> {
@@ -42,19 +39,38 @@ fn table_get(t: VocabTable, key: [u8]) -> Option<u32> {
 
 /// The longest non-empty key starting at `at`, with its length.
 fn table_longest(t: VocabTable, s: [u8], at: u64) -> Option<(u32, u64)> {
-    let n = std.num.min(t.max_len, s.len() - at)
-    while n > 0 {
-        if table_get(t, s[at..at + n]) is .Some(id) { return .Some((id, n)) }
-        n -= 1
+    let found: Option<(u32, u64)> = .None
+    let lo: u64 = 0
+    let hi = t.entries.len()
+    for depth in 0..s.len() - at {
+        let byte = s[at + depth].to_u32()
+        lo = narrow(t, lo, hi, depth, byte)
+        hi = narrow(t, lo, hi, depth, byte + 1)
+        if lo == hi { break }
+        // The shortest key of the range sorts first.
+        if t.entries[lo].key.len() == depth + 1 { found = .Some((t.entries[lo].id, depth + 1)) }
     }
-    .None
+    found
+}
+
+@derive(Copy)
+struct AddedToken {
+    id: u32
+    /// Matches only where no word character touches it.
+    single_word: bool
+    /// Swallows the whitespace before it.
+    lstrip: bool
+    /// Swallows the whitespace after it.
+    rstrip: bool
 }
 
 pub struct Tokenizer {
     vocab: VocabTable
-    added: VocabTable
-    /// Ids of the added tokens that swallow the whitespace before them.
-    lstrip: Vec<u32>
+    added: Vec<AddedToken>
+    /// Contents matched on the raw text, to indices into `added`.
+    added_raw: VocabTable
+    /// Normalized contents matched on the normalized text, to indices into `added`.
+    added_normalized: VocabTable
     unk_id: u32
     median_token_length: u64
     bound: u64
@@ -196,9 +212,12 @@ fn parse_tokenizer(bytes: [u8]) -> Tokenizer fails { std.json.Bad, BadTokenizer,
     let vocab_size = if model is .Unigram(_) { bound } else { vocab.entries.len() }
 
     // Added token ids follow `AddedVocabulary::add_tokens` in the tokenizers crate.
-    let added_entries: Vec<VocabEntry> = []
+    let added: Vec<AddedToken> = []
+    let contents: Vec<str> = []
+    let raw_entries: Vec<VocabEntry> = []
+    let special_entries: Vec<VocabEntry> = []
+    let normalized_entries: Vec<VocabEntry> = []
     let max_added: Option<u64> = .None
-    let lstrip_ids: Vec<u32> = []
     if json_field(root, "added_tokens")? is .Some(list) {
         let items = list
         while items.next_elem()? is .Some(item) {
@@ -207,9 +226,8 @@ fn parse_tokenizer(bytes: [u8]) -> Tokenizer fails { std.json.Bad, BadTokenizer,
             let lstrip = json_required(item, "lstrip")?.as_bool()?
             let rstrip = json_required(item, "rstrip")?.as_bool()?
             let normalized = json_required(item, "normalized")?.as_bool()?
-            if key.is_empty() || normalized || single_word || rstrip {
-                fail unsupported("added token that is empty or uses normalized/single_word/rstrip")
-            }
+            let special = if json_opt(item, "special")? is .Some(c) { c.as_bool()? } else { false }
+            if key.is_empty() { fail unsupported("empty added token") }
             let id = vocab_size
             if table_get(vocab, key) is .Some(known) {
                 id = known.to_u64()
@@ -220,13 +238,26 @@ fn parse_tokenizer(bytes: [u8]) -> Tokenizer fails { std.json.Bad, BadTokenizer,
             }
             max_added = .Some(std.num.max(max_added ?? 0, id))
             bound = std.num.max(bound, id + 1)
-            if lstrip { lstrip_ids.push(id.to_u32()) }
-            added_entries.push(VocabEntry { key, id: id.to_u32() })
+            contents.push(key.clone())
+            let index = added.len().to_u32()
+            added.push(AddedToken { id: id.to_u32(), single_word, lstrip, rstrip })
+            if normalized {
+                let pattern = chars_str(normalize_span(model, key))
+                if pattern.is_empty() { fail unsupported("added token that normalizes to nothing") }
+                let entry = VocabEntry { key: pattern, id: index }
+                if special { special_entries.push(move entry) } else { normalized_entries.push(move entry) }
+            } else {
+                raw_entries.push(VocabEntry { key, id: index })
+            }
         }
     }
-    let listed = added_entries.len()
-    let added = table_new(move added_entries)
-    if added.entries.len() < listed { fail unsupported("duplicated added token") }
+    contents.sort()
+    contents.dedup_by { a, b => a == b }
+    if contents.len() < added.len() { fail unsupported("duplicated added token") }
+    // Contents that normalize alike: the first special one wins, else the first. A table keeps the last.
+    normalized_entries.reverse()
+    special_entries.reverse()
+    for e in special_entries { normalized_entries.push(e.clone()) }
 
     lengths.sort()
     let mid = lengths.len() / 2
@@ -238,7 +269,16 @@ fn parse_tokenizer(bytes: [u8]) -> Tokenizer fails { std.json.Bad, BadTokenizer,
         (lengths[mid - 1] + lengths[mid]) / 2
     }
 
-    Tokenizer { vocab, added, lstrip: lstrip_ids, unk_id, median_token_length, bound, model }
+    Tokenizer {
+        vocab,
+        added,
+        added_raw: table_new(move raw_entries),
+        added_normalized: table_new(move normalized_entries),
+        unk_id,
+        median_token_length,
+        bound,
+        model,
+    }
 }
 
 /// Reads a `tokenizer.json`: BertNormalizer + BertPreTokenizer (+ FixedLength) +
@@ -265,6 +305,12 @@ fn str_chars(s: str) -> Vec<u32> {
         let scalar: u32 = c
         out.push(scalar)
     }
+    out
+}
+
+fn chars_str(chars: [u32]) -> str {
+    let out = ""
+    for c in chars { out.push_scalar(c) }
     out
 }
 
@@ -379,11 +425,11 @@ fn word_to_ids(t: Tokenizer, w: WordPiece, word: str, chars: u64, mut out: Vec<u
     }
 }
 
-/// Normalize, pre-tokenize and WordPiece a span with no added tokens.
-fn word_piece_span(t: Tokenizer, w: WordPiece, span: str, mut out: Vec<u32>) {
+/// Pre-tokenize and WordPiece a normalized span with no added tokens.
+fn word_piece_span(t: Tokenizer, w: WordPiece, span: [u32], mut out: Vec<u32>) {
     let word = ""
     let chars: u64 = 0
-    for c in normalize(w.bert, str_chars(span)) {
+    for c in span {
         let space = ucd_is_whitespace(c)
         let punct = !space && is_punct(c)
         if chars > 0 && (space || punct || w.fixed_length == .Some(chars)) {
@@ -403,7 +449,14 @@ fn word_piece_span(t: Tokenizer, w: WordPiece, span: str, mut out: Vec<u32>) {
     if chars > 0 { word_to_ids(t, w, word, chars, mut out) }
 }
 
-fn encode_span(t: Tokenizer, span: str, mut out: Vec<u32>) {
+fn normalize_span(model: Model, span: str) -> Vec<u32> {
+    match model {
+        .WordPiece(w) => normalize(w.bert, str_chars(span)),
+        .Unigram(u) => unigram_normalize(u, span),
+    }
+}
+
+fn encode_span(t: Tokenizer, span: [u32], mut out: Vec<u32>) {
     match t.model {
         .WordPiece(w) => word_piece_span(t, w, span, mut out),
         .Unigram(u) => unigram_span(t, u, span, mut out),
@@ -419,24 +472,67 @@ fn trimmed_len(s: str) -> u64 {
     end
 }
 
-/// Added tokens are matched leftmost-longest on the raw text, before normalization.
-fn encode(t: Tokenizer, text: str) -> Vec<u32> {
-    let out: Vec<u32> = []
+fn char_at(s: str, at: u64) -> u32 { std.text.decode_char(s, at).c }
+
+/// `text[from..to]`: an added token's id, or text between added tokens.
+@derive(Copy)
+struct Piece {
+    from: u64
+    to: u64
+    id: Option<u32>
+}
+
+/// Splits `text` at the leftmost-longest matches of the added tokens in `table`.
+fn split_added(t: Tokenizer, table: VocabTable, text: str) -> Vec<Piece> {
+    let pieces: Vec<Piece> = []
     let start: u64 = 0
     let i: u64 = 0
     while i < text.len() {
         // A UTF-8 key cannot match starting at a continuation byte.
-        if table_longest(t.added, text, i) is .Some((id, n)) {
-            let end = if t.lstrip.contains(id) { start + trimmed_len(text[start..i]) } else { i }
-            encode_span(t, text[start..end], mut out)
-            out.push(id)
-            i += n
-            start = i
-        } else {
+        let .Some((index, n)) = table_longest(table, text, i) else {
             i += 1
+            continue
+        }
+        let token = t.added[index.to_u64()]
+        let from = i
+        let to = i + n
+        // Even a rejected match uses up its text.
+        i = to
+        if token.single_word {
+            if from > 0 && ucd_is_word(char_at(text, text.floor_char_boundary(from - 1))) { continue }
+            if to < text.len() && ucd_is_word(char_at(text, to)) { continue }
+        }
+        // `from` is before `start` when the last token's `rstrip` ran into this one.
+        if token.lstrip && from > start { from = start + trimmed_len(text[start..from]) }
+        while token.rstrip && to < text.len() && ucd_is_whitespace(char_at(text, to)) {
+            to += std.text.scalar_len(text.byte(to))
+        }
+        if start < from { pieces.push(Piece { from: start, to: from, id: .None }) }
+        pieces.push(Piece { from, to, id: .Some(token.id) })
+        start = to
+    }
+    if start < text.len() { pieces.push(Piece { from: start, to: text.len(), id: .None }) }
+    pieces
+}
+
+/// Raw added tokens are matched before normalization, normalized ones after it.
+fn encode(t: Tokenizer, text: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for p in split_added(t, t.added_raw, text) {
+        if p.id is .Some(id) {
+            out.push(id)
+            continue
+        }
+        let chars = normalize_span(t.model, text[p.from..p.to])
+        if t.added_normalized.entries.is_empty() {
+            encode_span(t, chars, mut out)
+            continue
+        }
+        let normalized = chars_str(chars)
+        for q in split_added(t, t.added_normalized, normalized) {
+            if q.id is .Some(id) { out.push(id) } else { encode_span(t, str_chars(normalized[q.from..q.to]), mut out) }
         }
     }
-    encode_span(t, text[start..text.len()], mut out)
     out
 }
 

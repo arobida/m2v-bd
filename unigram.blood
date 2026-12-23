@@ -402,10 +402,14 @@ fn apply_step(step: Step, chars: [u32]) -> Vec<u32> {
     }
 }
 
-/// Normalize, pre-tokenize and run the model on a span with no added tokens.
-fn unigram_span(t: Tokenizer, u: Unigram, span: str, mut out: Vec<u32>) {
+fn unigram_normalize(u: Unigram, span: str) -> Vec<u32> {
     let chars = str_chars(span)
     for step in u.steps { chars = apply_step(step, chars) }
+    chars
+}
+
+/// Pre-tokenize and run the model on a normalized span with no added tokens.
+fn unigram_span(t: Tokenizer, u: Unigram, chars: [u32], mut out: Vec<u32>) {
     if !u.whitespace_split {
         piece_span(t, u, chars, mut out)
         return
