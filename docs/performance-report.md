@@ -62,11 +62,11 @@ Blood already outperforms `model2vec-rs` across all 7 end-to-end CLI benchmarks 
 
 ## 2. Profile Findings
 
-These come from short exploratory profiles, taken separately from the baseline, of the same source. The binaries had no symbols, so time inside Blood code is not split by function.
+These come from short exploratory profiles, taken separately from the baseline, of the same source. Those binaries had no symbols, so time inside Blood code was not split by function; Blood supports `blood profile ENTRY [--alloc] [--heap-live]` and `blood run --release --symbols` (plus `std.perf.heap_allocs()`, `heap_bytes()`, and `buffer_copies()` deltas) to get function-level CPU and allocation breakdowns before editing. If adding allocation ratchets in tests, place `@budget(max_heap_allocs: 0)` only on outer test wrappers, never on hot inner leaves (cross-unit leaves pay TLS deadline frames and lose auto-inlining).
 
 | Workload | Finding | What it suggests |
 |---|---|---|
-| 100k queries to JSON, `2M` | 115 ms and 803k allocations, about 8 per query | Rows start with no capacity and grow |
+| 100k queries to JSON, `2M` | 115 ms and 803k allocations, about 8 per query | `.lines()`, `ids`, `row`, and zero-capacity `json_row` buffers all allocate per query |
 | The same queries repeated 25 times | `memmove` was the busiest named function while running; after setting aside one waiting main thread, workers waited in about half of their samples | Copying and the serial steps between batches matter |
 | Dense `queries batch`, `8M` | Named allocator functions were about 5% of non-waiting samples; workers waited in roughly a quarter of theirs | Removing the `ids` allocation cannot close a 30–40% gap alone |
 | Shimmer documents, `single` | About 99% of samples in Blood code, almost none in the allocator | Saving allocations will not help here; computation must get cheaper |
@@ -88,7 +88,8 @@ Target: [`main.blood`](../main.blood)
 
 Encoding these queries takes about 5–8 ms, so most of the time goes elsewhere.
 
-- **Format a whole chunk into one buffer.** [`batch_text`](../main.blood#L122) builds one `Bytes` per text, then joins up to 1,024 of them on one thread. Let each worker write its chunk's rows into a single pre-sized buffer. [`json_row`](../main.blood#L84) starts empty; about `dim * 14 + 3` bytes per row is a reasonable estimate, and the buffer can still grow.
+- **Format a whole chunk into one buffer and write chunks directly.** [`batch_text`](../main.blood#L122) builds one `Bytes` per text, then joins up to 1,024 of them on one thread. Let each worker write its chunk's rows into a single pre-sized `Bytes` (about `dim * 14 + 3` bytes per row) while reusing `ids` and `row` across the chunk, and pass each chunk buffer straight to `AtomicFile.write_all` / `StdoutWriter.write_bytes` instead of re-concatenating them on the main thread (eliminating the ~75 MB `memmove`). [`json_row`](../main.blood#L84) also starts empty and can pre-size to `row.len() * 14 + 2`.
+- **Avoid per-line `str` heap allocations from `.lines()`.** In Blood, `str` stores up to 23 bytes inline and heap-allocates anything longer. [`std.sys.Fs.read_text(input)?.lines()`](../main.blood#L171) therefore allocates ~100k heap strings for 8-word queries. Keep the file text in one `str` and pass line offsets or `: view str` slices (keeping the `: view str` annotation so `byte_slice_with` does not allocate via `str_slice_v2`).
 - **Then try larger `CHUNK` and `BATCH` values.** They are [8 and 1,024](../main.blood#L79-L82), so 100k texts take 98 rounds that each wait for all workers. Larger batches use more memory.
 - **Decide on [`commit_durable(.Stable)`](../main.blood#L167).** It asks for the strongest flush the system has. Weakening it could save up to roughly 19 ms on this output, but a power loss could then lose a file the command reported as written. This is a product decision, not a free optimization.
 
@@ -96,17 +97,20 @@ Encoding these queries takes about 5–8 ms, so most of the time goes elsewhere.
 
 Targets: [`unigram.blood`](../unigram.blood), [`tokenizer.blood`](../tokenizer.blood), [`model.blood`](../model.blood)
 
-First time the stages separately: reading files, JSON, trie construction and weights. The files are 512 MB of weights and 18.6 MB of `tokenizer.json`.
+First time the stages separately (e.g. with `blood profile`): reading files, JSON, trie construction and weights. The files are 512 MB of weights and 18.6 MB of `tokenizer.json`.
 
 - **Parse each vocab entry once.** [`unigram_vocab`](../unigram.blood#L182) goes through each `[piece, score]` pair with `json_len`, `index(0)` and `index(1)`. Read it in sequence instead, still rejecting entries that do not have exactly two items.
-- **Map the weights instead of reading them.** Blood has `std.sys.Fs.mmap_ro_os`. [`Encoder.from_bytes`](../model.blood#L132) takes an owned `Vec<u8>`, so this needs an API change. The mapping is only safe if nobody else writes the file while it is in use.
+- **Map the weights instead of reading them.** Blood has `std.sys.Fs.mmap_ro_os`, which returns a **`linear` (`?Discard`) `std.ReadMap`**. Storing `ReadMap` inside `StaticModel` would make `StaticModel` and `Encoder` `linear` as well (no implicit drop, no `Clone`, requiring `<T: ?Discard>` in generics and explicit `defer` release everywhere). To keep the library API affine, either expose a scoped helper (`Encoder.with_mmap(path) { m => ... }`) or hold the `ReadMap` in [`main.blood`](../main.blood) with `defer` outside `StaticModel`. The mapping is only safe if nobody else writes the file while it is in use.
 - **Only if the timings justify it:** avoid the nested [`json_split`](../tokenizer.blood#L149) passes over `vocab`, pre-size the [`trie_new`](../unigram.blood#L33) vectors, and replace [`lengths.sort()`](../tokenizer.blood#L327) with a histogram.
 
 ### 3.3 Shimmer Documents (1.24–1.56× Rust, Except Short Texts in `single`)
 
 Target: [`sparse.blood`](../sparse.blood)
 
-- **Replace the [closure sort](../sparse.blood#L147) of every CSR entry.** Add into a dense accumulator per column, track the touched columns, and sort only those. Adding in the existing token order keeps the sums bit-identical. Reuse the accumulator between texts, since clearing a full one per text could cost more than the sort.
+In Blood, user packages cannot use `@interior_mut`, so [`SparseModel.encode_document`](../sparse.blood#L135) (which takes an immutable `SparseModel`) cannot hide a reusable accumulator across calls; meanwhile, non-`@inline` trailing-brace callees like [`sort_by_key`](../sparse.blood#L147) use normal closure lowering rather than forced splicing.
+
+- **Start with a closure-free packed sort.** Pack `(col.to_u64() << 32) | part_idx` into a `Vec<u64>` and sort with native `Vec<u64>.sort()` (no closure, half the element size of `(u64, f32)`, and `part_idx` preserves token order for bit-identical sums). This helps both `single` and `batch` without changing the public API.
+- **Add a reusable dense accumulator if `batch` still needs more.** For batch/CLI callers, add an internal `mut scratch` or chunked batch helper using an epoch-stamped dense accumulator (`acc: Vec<f32>`, `epoch: Vec<u32>`, `touched: Vec<u32>`), sorting only `touched` with native `sort()`.
 - **Store CSR column indices as `u32`,** checked at load. The public [`SparseRow.indices`](../sparse.blood#L24) is `Vec<u64>` and can stay that way.
 - **Measure again before going further.** If `pow` then dominates, precomputing `pow(data[k], pool_exponent)` helps columns with one contributor and a count of 1. How common those are has not been measured.
 
@@ -116,8 +120,8 @@ Target: [`sparse.blood`](../sparse.blood)
 
 Target: [`model.blood`](../model.blood)
 
-- **Find the cause first.** `flat` is already as fast as Rust or faster, so tokenizing and pooling are unlikely to explain the gap. What differs is one vector per text, a new `ids` buffer per call, and the harness's chunks of 8 texts against 32 in `encode_batch`. Try the harness with chunks of 32 to separate scheduling from encoding.
-- **Then reuse `ids`** between the calls of a worker. [`StaticModel.encode`](../model.blood#L310) allocates it every time. Expect a small gain.
+- **Find the cause first.** `flat` is already as fast as Rust or faster, so tokenizing and pooling are unlikely to explain the gap. What differs is one vector per text, a new `ids` buffer per call, and the harness's dynamic chunks of 8 texts against 32 in `encode_batch`. In [`harness.blood.txt`](../tools/bench/harness.blood.txt#L15), test both larger `par_map_dynamic` chunks (`32` / `64`) and static `std.tasks.par_map` (one contiguous run per pool thread) to separate scheduling contention from encoding.
+- **Avoid heap-allocating `ids` in [`StaticModel.encode`](../model.blood#L310).** Use a stack-allocated `mut [u32; 64]` (which coerces directly to `mut [u32]`), or `provide { std.mem.Arena }`, spilling to `Vec<u32>` only if a text exceeds 64 tokens. Expect a small gain given the ~5% allocator share in the profile.
 - **Pooling is optional.** [`model_pool`](../model.blood#L275) makes separate passes for the sum, mean, norm and final division. Fusing them would also speed up `flat`, but it is not the cause of this gap.
 
 Callers who can use one buffer should use `encode_batch`, which avoids the problem.
@@ -125,6 +129,8 @@ Callers who can use one buffer should use `encode_batch`, which avoids the probl
 ---
 
 ## 4. Shelved Until a Profile Points to Them
+
+Note that Blood keeps checked arithmetic (`+`, `-`, `*`, shifts, bounds) enabled in release builds (`blood build`), and calling `str.clear()` (as in [`word_piece.blood:326`](../word_piece.blood#L326) and [`pipeline.blood:362`](../pipeline.blood#L362)) invokes `std.rt.str_clear` and taints `Pure` tests to uncacheable `HostEffectful`—if any of the text paths below are reopened, prefer `std.bytes.Bytes.clear()` or a fresh `""` (inline SSO `<= 23` B).
 
 | Idea | Why it waits |
 |---|---|
@@ -138,23 +144,16 @@ Callers who can use one buffer should use `encode_batch`, which avoids the probl
 
 ---
 
-## 5. Corrections to the First Version
+## 5. Validation
 
-- Zeroing the output in `encode_batch` was listed as a cause of the `queries batch` gap. That mode calls `encode` once per text and never runs `encode_batch`.
-- Whether Blood supports `mmap` was left open. It does.
-- Shimmer came first because of its ratio. The order now follows time saved, evidence and risk.
-- Several source links pointed at the wrong lines.
-
----
-
-## 6. Validation
-
-After each step:
+Inner loop: `blood test`. Finish gate after each step:
 
 ```bash
 blood check
+blood lint
 blood test
+blood build
 python3 tools/bench/run.py "<why this run is needed>"
 ```
 
-Then replace the `TODO` in the new `docs/benchmarks/<timestamp>/report.md` with what caused the differences. Compare ratios, not milliseconds, and treat a change as real only if the changed code explains it or it shows up again in a later run. The benchmarks do not time loading on its own; the "One text" rows are the closest measure.
+Then replace the `TODO` in the new `docs/benchmarks/<timestamp>/report.md` with what caused the differences. Compare ratios, not milliseconds, and treat a change as real only if the changed code explains it or it shows up again in a later run. Both [`harness.blood.txt`](../tools/bench/harness.blood.txt#L54) and [`harness.rs`](../tools/bench/harness.rs#L26) already print `LOAD <ns>` on stdout (`run.py` currently ignores it), so load-time changes can also be measured directly from the harness without process-startup noise.
