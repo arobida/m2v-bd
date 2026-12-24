@@ -55,7 +55,7 @@ Blood already outperforms `model2vec-rs` across all 7 end-to-end CLI benchmarks 
 ### 1.3 How Far to Trust These Numbers
 
 - **Ratios can move without a code change.** Between the last two runs, `potion-base-2M` `queries single` moved from 1.00 to 1.13 and multilingual `docs batch` from 0.44 to 0.61, although the code they time was identical ([run notes](benchmarks/2026-12-24-134622/report.md)). The 1.09–1.13 dense `single` ratios are therefore not established deficits.
-- **The dense `queries batch` gap is more credible:** 1.29–1.39 here and 1.35–1.50 in earlier runs.
+- **The dense `queries batch` gap was mostly a harness error:** 1.29–1.39 here and 1.35–1.50 in earlier runs, but 0.90–1.07 once the harness was fixed (see 3.4).
 - **A large ratio can be a small cost.** The Shimmer document gap is about 8 ms per 100k short texts and 5 ms per 4k documents. Multilingual loading dominates a one-text run of about 400 ms, paid each time the CLI uses that model.
 
 ---
@@ -131,7 +131,18 @@ In Blood, user packages cannot use `@interior_mut`, so [`SparseModel.encode_docu
 - Every Shimmer benchmark is now faster than Rust (`0.24`–`0.98×`): `shimmer document queries batch` **21.4 → 13.4 ms** (ratio **1.51 → 0.95**, −37%), `document docs batch` **16.4 → 11.1 ms** (ratio **1.44 → 0.98**, −32%), `document docs single` **23.4 → 16.1 ms** (ratio **1.23 → 0.83**, −32%), `document queries single` **22.4 → 13.5 ms** (ratio **0.40 → 0.24**, −40%), and `query` tasks **0.31`–`0.83×**.
 - Implemented with `u32` CSR indices, in-place `sort_u32()` (removing `token_counts` allocation), closure-free packed `sort_u64()`, and precomputed `data_pow` for `count == 1` single-contributor columns.
 
-### 3.4 Dense English `queries batch` (1.29–1.39× Rust)
+### 3.4 Dense English `queries batch` (1.29–1.39× Rust; 0.90–1.07× with the harness fixed)
+
+**Correction ([`2026-12-24-221357`](benchmarks/2026-12-24-221357/report.md), repeated in [`2026-12-24-231227`](benchmarks/2026-12-24-231227/report.md)):** most of this gap came from the Blood benchmark harness, not the encoder. It kept each run's 100,000 result vectors alive while timing the next run; the Rust harness frees them first. With that fixed and the encoder unchanged, the ratios are:
+
+| Model | Before the fix | After the fix | Repeat |
+|---|---:|---:|---:|
+| `potion-base-2M` | 1.39 | **0.97** | **0.98** |
+| `potion-base-8M` | 1.39 | **1.02** | **0.99** |
+| `potion-base-32M` | 1.32 | **1.05** | **1.07** |
+| `blink-8M-int8` | 1.12 | **0.90** | **0.93** |
+
+Allocating one vector per text still costs time that `encode_batch` avoids, but it does not put Blood far behind Rust. Blood encoding times from earlier runs, including those below, were measured with the old harness. The plan below is kept as it was written.
 
 Target: [`model.blood`](../model.blood)
 
@@ -143,7 +154,7 @@ Callers who can use one buffer should use `encode_batch`, which avoids the probl
 
 **Measured result ([`2026-12-24-212606`](benchmarks/2026-12-24-212606/report.md)):**
 - `potion-base-2M dense queries batch`: **9.1 → 6.7 ms** (ratio **1.51 → 1.11**, −26%) and `queries single`: **6.0 → 5.5 ms** (ratio **1.01 → 0.84**, −17%) using the stack `[u32; 64]` `tokenize_word_piece_stack` fast path in `StaticModel.encode` and `par_map_dynamic(texts, 64)` in `harness.blood.txt`.
-- `potion-base-8M` / `32M` / `blink-8M-int8` `queries batch` improved modestly (**1.38 → 1.31–1.37**); the remaining gap vs. `flat` (`0.81`–`0.96×`) is per-text `Vec<f32>` output allocation. Documents (>64 tokens, uneven lengths) saw a slight uptick with `chunk_len = 64` (`blink-8M-int8 docs batch` **0.74 → 0.86**).
+- `potion-base-8M` / `32M` / `blink-8M-int8` `queries batch` improved modestly (**1.38 → 1.31–1.37**); the remaining gap was mostly the harness error described above, not per-text `Vec<f32>` allocation alone. Documents got slower (`blink-8M-int8 docs batch` **0.74 → 0.86**) because they overflow the 64-id stack buffer and were tokenized twice; skipping the buffer for texts over 300 bytes fixed that ([`2026-12-24-215323`](benchmarks/2026-12-24-215323/report.md), **0.77**).
 
 ---
 

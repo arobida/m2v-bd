@@ -43,6 +43,31 @@ priv fn checksum(rows: Vec<Out>) -> u64 {
     h
 }
 
+priv fn flat_checksum(m: Encoder, texts: [str]) -> u64 needs { std.tasks.Tasks } {
+    let warm = flat(m, texts)
+    let dim = warm.len() / texts.len()
+    let h: u64 = 0xcbf29ce484222325
+    for i in 0..warm.len() {
+        if i % dim == 0 { h = mix(h, dim) }
+        h = mix(h, std.f32.to_bits(warm[i]).to_u64())
+    }
+    h
+}
+
+/// Times one run in its own function so its result is freed before the next one,
+/// like `drop(out)` in harness.rs; in `main`'s loop it stayed alive during the next run.
+priv fn timed(m: Encoder, texts: [str], mode: str) -> (u64, u64) needs { std.tasks.Tasks, std.sys.Host } {
+    let t = std.time.Timer.start()
+    if mode == "flat" {
+        let out = flat(m, texts)
+        let ns = t.elapsed_ns()
+        return (ns, out.len())
+    }
+    let out = pass(m, texts, mode == "single")
+    let ns = t.elapsed_ns()
+    (ns, out.len())
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         try {
@@ -55,30 +80,11 @@ pub fn main() -> u8 {
             let m = Encoder.from_bytes(std.sys.Fs.read(files.tokenizer)?, std.sys.Fs.read(files.model)?, std.sys.Fs.read(files.config)?, a[2] == "query")?
             let load = t.elapsed_ns()
             std.sys.Stdio.write_out("LOAD $load\n")?
-            if a[3] == "flat" {
-                let warm = flat(m, texts)
-                let dim = warm.len() / texts.len()
-                let h: u64 = 0xcbf29ce484222325
-                for i in 0..warm.len() {
-                    if i % dim == 0 { h = mix(h, dim) }
-                    h = mix(h, std.f32.to_bits(warm[i]).to_u64())
-                }
-                std.sys.Stdio.write_out("CHECKSUM $h\n")?
-                for _ in 0..reps {
-                    let t = std.time.Timer.start()
-                    let out = flat(m, texts)
-                    let ns = t.elapsed_ns()
-                    std.sys.Stdio.write_out("SAMPLE $ns ${out.len()}\n")?
-                }
-                return 0
-            }
-            let sum = checksum(pass(m, texts, single))
+            let sum = if a[3] == "flat" { flat_checksum(m, texts) } else { checksum(pass(m, texts, single)) }
             std.sys.Stdio.write_out("CHECKSUM $sum\n")?
             for _ in 0..reps {
-                let t = std.time.Timer.start()
-                let out = pass(m, texts, single)
-                let ns = t.elapsed_ns()
-                std.sys.Stdio.write_out("SAMPLE $ns ${out.len()}\n")?
+                let (ns, n) = timed(m, texts, a[3])
+                std.sys.Stdio.write_out("SAMPLE $ns $n\n")?
             }
             0
         } catch {
