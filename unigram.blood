@@ -63,10 +63,10 @@ fn trie_new(pieces: VocabTable) -> Trie fails { BadTokenizer } {
         id.push(piece)
         first.push(label.len().to_u32())
         while at < end {
-            let byte = pieces.entries[at].key.byte(depth)
+            let byte = key_byte(pieces, at, depth)
             let from = at
             at += 1
-            while at < end && pieces.entries[at].key.byte(depth) == byte { at += 1 }
+            while at < end && key_byte(pieces, at, depth) == byte { at += 1 }
             label.push(byte)
             ranges.push((from.to_u32(), at.to_u32()))
         }
@@ -76,6 +76,13 @@ fn trie_new(pieces: VocabTable) -> Trie fails { BadTokenizer } {
     let root: Vec<u32> = Vec.filled(256, 0)
     for child in first[0]..first[1] { root[label[child.to_u64()].to_u64()] = child }
     Trie { root, first, label, id }
+}
+
+/// Byte `depth` of entry `i`'s key, which must be longer than `depth`.
+fn key_byte(pieces: VocabTable, i: u64, depth: u64) -> u8 {
+    // The prefix saves a jump to the key.
+    if depth < 8 { return ((pieces.prefixes[i] >> (56 - 8 * depth)) & 0xFF).to_u8() }
+    pieces.entries[i].key.byte(depth)
 }
 
 /// The child of `node` along `byte`, or 0.
@@ -263,15 +270,17 @@ fn parse_unigram(root: std.json.Cursor, model: std.json.Cursor, vocab_json: [u8]
 @derive(Copy)
 struct BestPath {
     score: f64
-    /// Byte position the last token starts at.
-    starts_at: u64
+    /// Byte position the last token starts at, or `UNSET`.
+    starts_at: u32
     id: u32
 }
 
+const UNSET: u32 = std.u32.MAX
+
 /// Ties keep the path found first: earlier start, then shorter piece.
-fn relax(mut best: Vec<Option<BestPath>>, end: u64, path: BestPath) {
-    if best[end] is .Some(old) && path.score <= old.score { return }
-    best[end] = .Some(path)
+fn relax(mut best: Vec<BestPath>, end: u64, path: BestPath) {
+    if best[end].starts_at != UNSET && path.score <= best[end].score { return }
+    best[end] = path
 }
 
 /// First entry in `[lo, hi)`, all sharing `depth` bytes, whose next byte is at
@@ -306,30 +315,37 @@ fn narrow(pieces: VocabTable, lo: u64, hi: u64, depth: u64, min: u32) -> u64 {
 }
 
 fn viterbi(t: Tokenizer, u: Unigram, text: str, mut out: Vec<u32>) {
-    let best: Vec<Option<BestPath>> = Vec.filled(text.len() + 1, .None)
-    for (start, _) in text.char_indices() {
-        let so_far: f64 = if best[start] is .Some(p) { p.score } else { 0.0 }
-        let next = start + std.text.scalar_len(text.byte(start))
+    let b: [u8] = text
+    assert b.len() < UNSET.to_u64()
+    let best: Vec<BestPath> = Vec.filled(b.len() + 1, BestPath { score: 0.0, starts_at: UNSET, id: 0 })
+    let start: u64 = 0
+    while start < b.len() {
+        // 0.0 while unset.
+        let so_far = best[start].score
+        let starts_at = start.to_u32()
+        let next = start + std.text.scalar_len(b[start])
         let single = false
         let node: u64 = 0
-        for at in start..text.len() {
-            node = u.trie.child(node, text.byte(at))
+        for at in start..b.len() {
+            node = u.trie.child(node, b[at])
             if node == 0 { break }
             let id = u.trie.id[node]
             if id != NO_PIECE {
                 let end = at + 1
-                relax(mut best, end, BestPath { score: u.scores[id.to_u64()] + so_far, starts_at: start, id })
+                relax(mut best, end, BestPath { score: u.scores[id.to_u64()] + so_far, starts_at, id })
                 if end == next { single = true }
             }
         }
-        if !single { relax(mut best, next, BestPath { score: u.unk_score + so_far, starts_at: start, id: t.unk_id }) }
+        if !single { relax(mut best, next, BestPath { score: u.unk_score + so_far, starts_at, id: t.unk_id }) }
+        start = next
     }
 
     // Walk back, fusing consecutive unknown pieces; ids come out reversed.
     let ids: Vec<u32> = []
-    let end = text.len()
+    let end = b.len()
     let run_end: Option<u64> = .None
-    while best[end] is .Some(p) {
+    while best[end].starts_at != UNSET {
+        let p = best[end]
         if p.id == t.unk_id {
             if run_end is .None { run_end = .Some(end) }
         } else {
@@ -337,7 +353,7 @@ fn viterbi(t: Tokenizer, u: Unigram, text: str, mut out: Vec<u32>) {
             run_end = .None
             ids.push(p.id)
         }
-        end = p.starts_at
+        end = p.starts_at.to_u64()
     }
     if run_end is .Some(to) { push_unknown_reversed(t, u, text[0..to], mut ids) }
     ids.reverse()

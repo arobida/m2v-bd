@@ -329,7 +329,6 @@ priv fn split_piece_stack(t: Tokenizer, tables: PieceTables, word_lo: u64, word_
 /// Allocation-free WordPiece ASCII fast path into a caller-supplied stack buffer.
 /// Returns `.None` if the text needs the general tokenizer path or exceeds `out.len()`.
 priv fn tokenize_word_piece_stack(t: Tokenizer, text: str, max_length: Option<u64>, mut out: [u32]) -> Option<u64> {
-    if !t.added_normalized.entries.is_empty() { return .None }
     let .WordPiece(w) = t.model else { return .None }
     let .Some(tables) = w.tables else { return .None }
     if w.max_word_chars == 0 { return .None }
@@ -342,10 +341,15 @@ priv fn tokenize_word_piece_stack(t: Tokenizer, text: str, max_length: Option<u6
     }
     let span: view str = text[0..end]
     let b: [u8] = span
+    if may_match_normalized(t.added_normalized, b) { return .None }
     if !t.added_raw.entries.is_empty() {
         let lead = t.added_raw.entries[0].key.byte(0)
         if lead != t.added_raw.entries[t.added_raw.entries.len() - 1].key.byte(0) { return .None }
-        if std.bytes.find_byte(b, 0, b.len(), lead) < b.len() { return .None }
+        let at = std.bytes.find_byte(b, 0, b.len(), lead)
+        while at < b.len() {
+            if table_longest(t.added_raw, b, at) is .Some { return .None }
+            at = std.bytes.find_byte(b, at + 1, b.len(), lead)
+        }
     }
 
     let limit = max_length ?? std.u64.MAX

@@ -517,3 +517,158 @@ fn all_ids(t: Tokenizer, text: str) -> Vec<u32> {
     encode(t, text, std.u64.MAX, mut out)
     out
 }
+
+test "normalized added tokens keep the fast path when they cannot match" {
+    let pad = added_json("[PAD]", "normalized single_word lstrip rstrip special")
+    let unk = added_json("[UNK]", "special")
+    // "zzqq" does not start with `[`, so it turns the fast path off without ever matching.
+    let fast = Tokenizer.from_json(json_with(NORM, PRE, "[$pad,$unk]", "100"))?
+    let slow = Tokenizer.from_json(json_with(NORM, PRE, "[$pad,$unk,${added_json("zzqq", "normalized")}]", "100"))?
+    for text in ["", "hello world", "a[i]", "[pa", "[path]", "hello [", "[UNK]", "a [UNK] b", "[unk]"] {
+        assert !may_match_normalized(fast.added_normalized, text)
+        check_ids(fast, text, .None, slow.tokenize(text, .None))
+    }
+    for text in ["[PAD]", "[pad]", "x [Pad] y", "[\u{0}PAD]", "[P\u{301}AD]", "[[pad]", "a[i] [PAD]"] {
+        assert may_match_normalized(fast.added_normalized, text)
+    }
+    for text in [
+        "", "hello world", "a[i]", "[pa", "[path]", "hello [", "[UNK]", "a [UNK] b", "[unk]",
+        "[PAD]", "[pad]", "x [Pad] y", "[\u{0}PAD]", "[P\u{301}AD]", "hello [PAD", "[[pad]", "a[i] [PAD]",
+    ] {
+        let want = slow.tokenize(text, .None)
+        check_ids(fast, text, .None, want)
+        let out: [u32; 64] = [0; 64]
+        if tokenize_word_piece_stack(fast, text, .None, mut out) is .Some(n) {
+            assert n == want.len()
+            for i in 0..n { assert out[i] == want[i] }
+        }
+    }
+    let out: [u32; 64] = [0; 64]
+    assert tokenize_word_piece_stack(fast, "a[i] [path]", .None, mut out) is .Some(_)
+}
+
+test "no other character normalizes to `[`" {
+    // `may_match_normalized` relies on this.
+    for c in 0x80..0x110000 {
+        if c >= 0xD800 && c < 0xE000 { continue }
+        let out: Vec<u32> = []
+        ucd_push_decomposed(mut out, c.to_u32())
+        for d in out {
+            let lower: Vec<u32> = []
+            ucd_push_lowercase(mut lower, d)
+            assert d != '[' && !lower.contains('[')
+        }
+    }
+}
+
+fn roll(mut seed: u64, n: u64) -> u64 {
+    seed = seed ^ (seed << 13)
+    seed = seed ^ (seed >> 7)
+    seed = seed ^ (seed << 17)
+    seed % n
+}
+
+fn random_chars(mut seed: u64, alphabet: [u32], max: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for _ in 0..roll(mut seed, max + 1) { out.push(alphabet[roll(mut seed, alphabet.len())]) }
+    out
+}
+
+test "fused one-character replaces match applying each in turn" {
+    let alphabet = str_chars("abc !é中")
+    let seed: u64 = 0x9E3779B97F4A7C15
+    for _ in 0..500 {
+        let steps: Vec<Step> = []
+        let froms: Vec<u32> = []
+        let tos: Vec<Vec<u32>> = []
+        for _ in 0..1 + roll(mut seed, 8) {
+            let f = alphabet[roll(mut seed, alphabet.len())]
+            let to = random_chars(mut seed, alphabet, 3)
+            froms.push(f)
+            tos.push(to.clone())
+            push_step(.Replace { from: [f], to }, mut steps)
+        }
+        assert steps.len() == 1
+        let p = Pipeline { steps, pre: [] }
+        for _ in 0..8 {
+            let input = random_chars(mut seed, alphabet, 12)
+            let text = ""
+            for c in input { text.push_scalar(c) }
+            let want = input
+            for i in 0..froms.len() {
+                let next: Vec<u32> = []
+                for c in want {
+                    if c == froms[i] { for t in tos[i] { next.push(t) } } else { next.push(c) }
+                }
+                want = next
+            }
+            assert p.normalize(text) == want
+        }
+    }
+}
+
+test "a fused map holds 255 characters, then starts another" {
+    let steps: Vec<Step> = []
+    for i in 0..300u32 { push_step(.Replace { from: [i], to: [i + 1] }, mut steps) }
+    assert steps.len() == 2
+    assert Pipeline { steps, pre: [] }.normalize("a") == [300]
+}
+
+/// `Charsmap.apply` without its ASCII shortcut.
+fn naive_charsmap(m: Charsmap, text: str) -> Vec<u32> {
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.text.next_grapheme(text, at)
+        let whole: Option<str> = if end - at < 6 { m.lookup(text[at..end]) } else { .None }
+        if whole is .Some(to) {
+            out.push(to)
+            at = end
+            continue
+        }
+        while at < end {
+            let next = at + std.text.scalar_len(text.byte(at))
+            if m.lookup(text[at..next]) is .Some(to) { out.push(to) } else { out.push(text[at..next]) }
+            at = next
+        }
+    }
+    str_chars(out)
+}
+
+test "precompiled charsmap matches the grapheme-by-grapheme version" {
+    let m = Charsmap.parse(small_charsmap())?
+    let alphabet = str_chars("qqbb \r\né\u{301}\u{200D}😀")
+    let seed: u64 = 0x2545F4914F6CDD1D
+    for _ in 0..3000 {
+        let input = random_chars(mut seed, alphabet, 16)
+        let text = ""
+        for c in input { text.push_scalar(c) }
+        assert m.apply(input) == naive_charsmap(m, text)
+    }
+}
+
+test "table_new agrees with a sorted oracle on generated keys" {
+    let alphabet = ["a", "b", "\0", "é"]
+    let stems = ["", "abababab", "abababababababab", "a\0\0\0\0\0\0\0"]
+    let keys: Vec<str> = []
+    let x: u64 = 0x9E3779B97F4A7C15
+    for _ in 0..3000 {
+        let key = stems[roll(mut x, 4)].clone()
+        for _ in 0..roll(mut x, 9) { key.push(alphabet[roll(mut x, 4)]) }
+        keys.push(key)
+    }
+    let t = table_new([VocabEntry { key: keys[i].clone(), id: i.to_u32() } for i in 0..keys.len()])
+    assert t.prefixes.len() == t.entries.len()
+    for i in 0..t.entries.len() {
+        assert t.prefixes[i] == key_prefix(t.entries[i].key)
+        if i > 0 { assert std.text.cmp(t.entries[i - 1].key, t.entries[i].key) is .Less }
+    }
+    for i in 0..keys.len() {
+        let last = i
+        for j in i + 1..keys.len() { if keys[j] == keys[i] { last = j } }
+        assert table_get(t, keys[i]) == .Some(last.to_u32())
+    }
+    let distinct: Set<str> = Set.new()
+    for k in keys { let _ = distinct.insert(k.clone()) }
+    assert t.entries.len() == distinct.len()
+}

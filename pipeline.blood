@@ -23,6 +23,9 @@ enum PreTokenizer {
 enum Step {
     Bert(BertFlags),
     Replace { from: Vec<u32>, to: Vec<u32> },
+    /// Consecutive one-character `Replace`s as one pass: `from[i]` becomes `to[i]`.
+    /// `ascii[c]` is 0, or 1 + the index of `c` in `from`.
+    Chars { from: Vec<u32>, to: Vec<Vec<u32>>, ascii: Vec<u8> },
     /// `Replace` with the regex `\s+`.
     Spaces { to: Vec<u32> },
     /// `Replace` with the regex ` {2,}`. No other regex is accepted.
@@ -53,6 +56,8 @@ fn Pipeline.ends_in_bytes(p: Pipeline) -> bool { p.pre.len() > 0 && p.pre[p.pre.
 struct Charsmap {
     trie: Vec<u32>
     normalized: str
+    /// Which ASCII characters the map leaves alone.
+    plain: Vec<bool>
 }
 
 fn Charsmap.parse(encoded: str) -> Charsmap fails { BadTokenizer } {
@@ -61,10 +66,18 @@ fn Charsmap.parse(encoded: str) -> Charsmap fails { BadTokenizer } {
         if blob.len() < 4 { fail malformed("precompiled_charsmap is truncated") }
         let units = std.bytes.load_u32_le(blob, 0).to_u64() / 4
         if units > (blob.len() - 4) / 4 { fail malformed("precompiled_charsmap is truncated") }
-        Charsmap {
+        let m = Charsmap {
             trie: Vec.from_fn(units) { i => std.bytes.load_u32_le(blob, 4 + i * 4) },
             normalized: std.text.from_utf8_slice(blob[4 + units * 4..blob.len()])?,
+            plain: [],
         }
+        for c in 0..128u32 {
+            let one = ""
+            one.push_scalar(c)
+            let plain = m.lookup(one) is .None
+            m.plain.push(plain)
+        }
+        m
     } catch {
         BadTokenizer { message } => fail BadTokenizer { message },
         std.Malformed { .. } => fail malformed("precompiled_charsmap is not base64 or not UTF-8"),
@@ -96,33 +109,102 @@ fn Charsmap.lookup(m: Charsmap, chunk: str) -> Option<str> {
     .None
 }
 
+fn printable_ascii(b: u8) -> bool { b >= 0x20 && b <= 0x7E }
+
 /// Replaces short graphemes whole where the map knows them, else character by character.
 fn Charsmap.apply(m: Charsmap, chars: [u32]) -> Vec<u32> {
     let text = ""
     for c in chars { text.push_scalar(c) }
-    let out = ""
+    let bytes: [u8] = text
+    let out: Vec<u32> = Vec.with_capacity(chars.len())
     let at: u64 = 0
-    while at < text.len() {
+    while at < bytes.len() {
+        // Printable ASCII before more of it, or at the end, is a grapheme of its own.
+        while at < bytes.len() && printable_ascii(bytes[at]) && m.plain[bytes[at].to_u64()]
+            && (at + 1 == bytes.len() || printable_ascii(bytes[at + 1]))
+        {
+            out.push(bytes[at].to_u32())
+            at += 1
+        }
+        if at == bytes.len() { break }
         let end = std.text.next_grapheme(text, at)
         let whole: Option<str> = if end - at < 6 { m.lookup(text[at..end]) } else { .None }
         if whole is .Some(to) {
-            out.push(to)
+            for c in str_chars(to) { out.push(c) }
             at = end
             continue
         }
         while at < end {
-            let next = at + std.text.scalar_len(text.byte(at))
-            if m.lookup(text[at..next]) is .Some(to) { out.push(to) } else { out.push(text[at..next]) }
+            let next = at + std.text.scalar_len(bytes[at])
+            if m.lookup(text[at..next]) is .Some(to) {
+                for c in str_chars(to) { out.push(c) }
+            } else {
+                out.push(char_at(text, at))
+            }
             at = next
         }
     }
-    str_chars(out)
+    out
+}
+
+/// Appends `step`, folding a one-character `Replace` into a `.Chars`.
+fn push_step(move step: Step, mut steps: Vec<Step>) {
+    match step {
+        .Replace { from, to } if from.len() == 1 => push_char(from[0], to, mut steps),
+        other => steps.push(other),
+    }
+}
+
+/// Composes `f` -> `to` after the map that ends `steps`, or starts one.
+fn push_char(f: u32, to: [u32], mut steps: Vec<Step>) {
+    let froms: Vec<u32> = []
+    let tos: Vec<Vec<u32>> = []
+    let ascii: Vec<u8> = Vec.filled(128, 0)
+    match try steps.pop() {
+        .Ok(.Chars { from, to: old, ascii: table }) if from.len() < 255 => {
+            froms = from
+            ascii = table
+            for t in old { tos.push(replace_all(t, to) { k => if t[k] == f { 1 } else { 0 } }) }
+        },
+        .Ok(other) => steps.push(other),
+        .Err(_) => {},
+    }
+    // An `f` already mapped never reaches this step raw.
+    if !froms.contains(f) {
+        froms.push(f)
+        tos.push(to.to_vec())
+        if f < 128 { ascii[f.to_u64()] = froms.len().to_u8() }
+    }
+    steps.push(.Chars { from: froms, to: tos, ascii })
+}
+
+/// 1 + the index of `c` in `from`, 0 if it stays.
+@inline
+fn char_slot(from: [u32], ascii: [u8], wide: bool, c: u32) -> u64 {
+    if c < 128 { return ascii[c.to_u64()].to_u64() }
+    if wide { for i in 0..from.len() { if from[i] == c { return i + 1 } } }
+    0
+}
+
+fn replace_chars(from: [u32], to: [Vec<u32>], ascii: [u8], move chars: Vec<u32>) -> Vec<u32> {
+    let wide = false
+    for f in from { if f >= 128 { wide = true } }
+    let first: u64 = 0
+    while first < chars.len() && char_slot(from, ascii, wide, chars[first]) == 0 { first += 1 }
+    if first == chars.len() { return chars }
+    let out: Vec<u32> = Vec.with_capacity(chars.len() * 2)
+    for k in 0..chars.len() {
+        let c = chars[k]
+        let slot = if k < first { 0 } else { char_slot(from, ascii, wide, c) }
+        if slot == 0 { out.push(c) } else { for t in to[slot - 1] { out.push(t) } }
+    }
+    out
 }
 
 /// Appends the steps of `norm`, flattening nested sequences.
 fn push_steps(norm: std.json.Cursor, mut steps: Vec<Step>) fails { std.json.Bad, BadTokenizer } {
     if json_required(norm, "type")?.as_str()? != "Sequence" {
-        steps.push(normalizer_step(norm)?)
+        push_step(normalizer_step(norm)?, mut steps)
         return
     }
     let items = json_required(norm, "normalizers")?
@@ -300,6 +382,7 @@ fn apply_step(step: Step, move chars: Vec<u32>) -> Vec<u32> {
                 if from.len() <= chars.len() - k && std.slice.eq(chars[k..k + from.len()], from) { from.len() } else { 0 }
             }
         },
+        .Chars { from, to, ascii } => replace_chars(from, to, ascii, chars),
         .Spaces { to } => replace_all(chars, to) { k => space_run(chars, k) },
         .DoubleSpaces { to } => replace_all(chars, to) { k =>
             let end = k

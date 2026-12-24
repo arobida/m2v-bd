@@ -65,12 +65,28 @@ fn table_new(move entries: Vec<VocabEntry>) -> VocabTable {
         let end = run + 1
         while end < n && keys[end].prefix == p { end += 1 }
         if end - run > 1 {
-            std.slice.sort_unstable_by(mut keys.items.slice_mut(run, end)) { a, b =>
-                let oa = n - 1 - a.rev_idx.to_u64()
-                let ob = n - 1 - b.rev_idx.to_u64()
-                let c = std.text.cmp(entries[oa].key, entries[ob].key)
-                if c is .Equal { a.rev_idx.cmp(b.rev_idx) } else { c }
+            // Sort natively by the next 8 bytes; only ties on those too need the keys.
+            for i in run..end {
+                let key: [u8] = entries[n - 1 - keys[i].rev_idx.to_u64()].key
+                keys[i].prefix = if key.len() > 8 { key_prefix(key[8..key.len()]) } else { 0 }
             }
+            std.slice.sort_unstable(mut keys.items.slice_mut(run, end))
+            let tie = run
+            while tie < end {
+                let next = keys[tie].prefix
+                let tie_end = tie + 1
+                while tie_end < end && keys[tie_end].prefix == next { tie_end += 1 }
+                if tie_end - tie > 1 {
+                    std.slice.sort_unstable_by(mut keys.items.slice_mut(tie, tie_end)) { a, b =>
+                        let oa = n - 1 - a.rev_idx.to_u64()
+                        let ob = n - 1 - b.rev_idx.to_u64()
+                        let c = std.text.cmp(entries[oa].key, entries[ob].key)
+                        if c is .Equal { a.rev_idx.cmp(b.rev_idx) } else { c }
+                    }
+                }
+                tie = tie_end
+            }
+            for i in run..end { keys[i].prefix = p }
         }
         run = end
     }
@@ -143,6 +159,35 @@ fn table_longest(t: VocabTable, s: [u8], at: u64) -> Option<(u32, u64)> {
         if t.entries[lo].key.len() == depth + 1 { found = .Some((t.entries[lo].id, depth + 1)) }
     }
     found
+}
+
+/// False only if no key of `table` can occur in the normalized form of `text`. May wrongly say true.
+fn may_match_normalized(table: VocabTable, text: [u8]) -> bool {
+    let n = table.entries.len()
+    if n == 0 { return false }
+    // BertNormalizer never makes a `[` out of another character, so only raw `[`s can start such a key.
+    if table.entries[0].key.byte(0) != '[' || table.entries[n - 1].key.byte(0) != '[' { return true }
+    let at = std.bytes.find_byte(text, 0, text.len(), '[')
+    while at < text.len() {
+        for e in 0..n {
+            let len = table.entries[e].key.len()
+            let k: u64 = 1
+            while k < len && at + k < text.len() {
+                let c = text[at + k]
+                // Normalizing may delete or change these.
+                if c >= 0x7F || c < 0x20 { return true }
+                if ascii_lower(c) != ascii_lower(table.entries[e].key.byte(k)) { break }
+                k += 1
+            }
+            if k == len { return true }
+        }
+        at = std.bytes.find_byte(text, at + 1, text.len(), '[')
+    }
+    false
+}
+
+fn ascii_lower(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32 } else { c }
 }
 
 @derive(Copy)
@@ -640,10 +685,10 @@ fn split_added(t: Tokenizer, table: VocabTable, text: str) -> Vec<Piece> {
 
 /// Encodes text without raw added tokens. The WordPiece fast path may stop once there are `limit` ids.
 fn encode_text(t: Tokenizer, text: str, limit: u64, mut out: Vec<u32>) {
-    if t.added_normalized.entries.is_empty()
-        && t.model is .WordPiece(w)
+    if t.model is .WordPiece(w)
         && w.tables is .Some(tables)
         && w.max_word_chars > 0
+        && !may_match_normalized(t.added_normalized, text)
     {
         word_piece_fast(t, w, tables, text, limit, mut out)
         return
