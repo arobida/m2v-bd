@@ -322,17 +322,17 @@ test "bpe merges by rank, then left to right" {
 test "bpe unknown characters" {
     // Without an unk token they vanish, and their neighbors can merge.
     let none = Tokenizer.from_json(bpe_json("null", r#""merges":["a b"]"#))?
-    assert encode(none, "aéb") == [4]
+    assert all_ids(none, "aéb") == [4]
     let single = Tokenizer.from_json(bpe_json("null", r#""unk_token":"<unk>","merges":["a b"]"#))?
-    assert encode(single, "aééb") == [1, 0, 0, 2]
+    assert all_ids(single, "aééb") == [1, 0, 0, 2]
     let fused = Tokenizer.from_json(bpe_json("null", r#""unk_token":"<unk>","fuse_unk":true,"merges":["a b"]"#))?
-    assert encode(fused, "aééb") == [1, 0, 2]
+    assert all_ids(fused, "aééb") == [1, 0, 2]
     let bytes = Tokenizer.from_json(bpe_json("null", r#""unk_token":"<unk>","byte_fallback":true,"merges":["a b"]"#))?
-    assert encode(bytes, "aqrb") == [1, 9, 10, 2]
+    assert all_ids(bytes, "aqrb") == [1, 9, 10, 2]
 }
 
 fn pieces_of(pre: str, text: str) -> Vec<u32> fails { BadTokenizer } {
-    encode(Tokenizer.from_json(bpe_json(pre, r#""ignore_merges":true,"merges":[]"#))?, text)
+    all_ids(Tokenizer.from_json(bpe_json(pre, r#""ignore_merges":true,"merges":[]"#))?, text)
 }
 
 test "split and ByteLevel pre-tokenizers" {
@@ -392,4 +392,128 @@ test "ASCII shortcuts agree with the generated tables" {
         let n = ucd_upper(LOWER_FROM, c)
         assert lower == [if n > 0 && LOWER_FROM[n - 1] == c { LOWER_TO[n - 1] } else { c }]
     }
+}
+
+test "SWAR scan agrees with a byte-by-byte one" {
+    let base = std.bytes.of_str("Ab9zZ0aQ")
+    for c in 0..256 {
+        for at in [0u64, 3, 7] {
+            let bytes = base.clone()
+            bytes[at] = c.to_u8()
+            let (n, lowered) = scan_alnum(std.bytes.load_u64_le(bytes, 0))
+            let want: u64 = 0
+            while want < 8 && bytes[want] < 0x80 && is_ascii_alnum(bytes[want]) { want += 1 }
+            assert n == want
+            for k in 0..n {
+                let b = bytes[k]
+                let lower = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+                assert ((lowered >> (8 * k)) & 0xFF) == lower.to_u64()
+            }
+        }
+    }
+}
+
+fn is_ascii_alnum(b: u8) -> bool { (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+
+fn piece_get(p: PieceTable, key: str) -> Option<u32> {
+    let b: [u8] = key
+    p.get(load_word(b, 0), load_word(b, 8), b.len())
+}
+
+test "piece table lookups" {
+    let keys = ["a", "a\0", "a\0\0", "abcdefgh", "abcdefghi", "abcdefghijklmnop", "abcdefghijklmnopq"]
+    let p = piece_table(table_new([VocabEntry { key: keys[i].clone(), id: i.to_u32() } for i in 0..keys.len()]))
+    let .Some(p) = p else { assert false
+        return }
+    for i in 0..6 { assert piece_get(p, keys[i]) == .Some(i.to_u32()) }
+    for missing in ["b", "\0", "a\0\0\0", "abcdefg", "abcdefghij", "abcdefghijklmnoq"] { assert piece_get(p, missing) is .None }
+}
+
+/// `t` with a normalized added token that no cleaned text holds, which turns the fast path off.
+fn slow_only(json: [u8]) -> Tokenizer fails { BadTokenizer } {
+    let t = Tokenizer.from_json(json)?
+    t.added_normalized = table_new([VocabEntry { key: "\u{1}", id: 0 }])
+    t
+}
+
+test "the WordPiece fast path agrees with the slow one" {
+    let pre_fixed = r#"{"type":"Sequence","pretokenizers":[{"type":"BertPreTokenizer"},{"type":"FixedLength","length":3}]}"#
+    let texts = [
+        "hello world, HELLO!world abc abd wor ld",
+        "a\u{1}b \u{b}e\u{c}e \u{7f} hello\u{0}world ab\rab\tab\nab",
+        "e\u{301} hello\u{301} \u{301}e ,\u{301}e a \u{327}\u{301} é Ébc",
+        "abcdefghabcdefgh abcdefghabcdefghe eeeeeeee eeeeeeeeeeeeeeee eeeeeeeeeeeeeeeee helloeeeeeeeeeee",
+        "hello中world 中 ab 中中 é é é é é é hello wörld ab\u{3000}ab\u{a0}c abécd e",
+        "q z qq hello q ! q world q q ab",
+        "abc.abd,[CLS]~e_e 9a ##e ab",
+        "",
+        "  \t ",
+    ]
+    for norm in [NORM, CASED] {
+        for pre in [PRE, pre_fixed.clone()] {
+            for max_chars in ["0", "1", "5", "100"] {
+                let fast = Tokenizer.from_json(json_with(norm, pre, "[]", max_chars))?
+                let slow = slow_only(json_with(norm, pre, "[]", max_chars))?
+                for text in texts {
+                    assert all_ids(fast, text) == all_ids(slow, text)
+                    for max in 0..12 { assert fast.tokenize(text, .Some(max)) == slow.tokenize(text, .Some(max)) }
+                }
+            }
+        }
+    }
+}
+
+test "the word-ending bytes are ASCII whitespace and punctuation" {
+    for c in 0..256 {
+        let b = c.to_u8()
+        assert ends_word(b) == (is_ascii_space(b) || (b < 0x80 && is_punct(b.to_u32())))
+    }
+}
+
+test "unigram trie walks agree with the sorted entries" {
+    let keys: Vec<str> = ["", "a", "ab", "abc", "abd", "b", "\u{2581}", "\u{2581}a", "\u{2581}ab", "\u{2582}", "中", "中文", "abcdefghij"]
+    let wide = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    for i in 0..wide.len() { keys.push("\u{2581}${wide[i..i + 1]}") }
+    let t = table_new([VocabEntry { key: keys[i].clone(), id: i.to_u32() } for i in 0..keys.len()])
+    let trie = trie_new(t)?
+    let probes: Vec<str> = ["abcx", "abd", "abcdefghijk", "abcdefgx", "中文字", "\u{2581}abz", "\u{2581}Zq", "\u{2581}!", "\u{2581}~", "\u{2582}a", "z", "\0"]
+    for k in keys { probes.push(k.clone()) }
+    for s in probes {
+        let node: u64 = 0
+        for n in 1..=s.len() {
+            let under = false
+            let id = NO_PIECE
+            for e in t.entries {
+                if e.key.len() >= n && std.bytes.cmp(std.bytes.of_str(e.key)[0..n], std.bytes.of_str(s)[0..n]) is .Equal {
+                    under = true
+                    if e.key.len() == n { id = e.id }
+                }
+            }
+            node = trie.child(node, s.byte(n - 1))
+            assert (node != 0) == under
+            if node == 0 { break }
+            assert trie.id[node] == id
+        }
+    }
+}
+
+test "colliding pieces turn the piece table off" {
+    // 33 keys make 256 slots, so a home slot is the hash's top 8 bits.
+    let entries: Vec<VocabEntry> = []
+    let n: u64 = 0
+    while entries.len() <= MAX_PROBES {
+        let key = "$n"
+        if piece_hash(load_word(key, 0), load_word(key, 8)) >> 56 == 0 { entries.push(VocabEntry { key, id: 0 }) }
+        n += 1
+    }
+    let all = table_new([VocabEntry { key: e.key.clone(), id: 0 } for e in entries])
+    assert piece_table(all) is .None
+    entries.truncate(MAX_PROBES)
+    assert piece_table(table_new(move entries)) is .Some(_)
+}
+
+fn all_ids(t: Tokenizer, text: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    encode(t, text, std.u64.MAX, mut out)
+    out
 }

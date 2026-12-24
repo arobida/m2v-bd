@@ -125,15 +125,6 @@ enum Model {
     Bpe(Bpe),
 }
 
-struct WordPiece {
-    bert: BertFlags
-    /// Continuation pieces, without their prefix.
-    cont: VocabTable
-    max_word_chars: u64
-    /// Chunk length of the FixedLength step, if the pipeline has one.
-    fixed_length: Option<u64>
-}
-
 // --- tokenizer.json ----------------------------------------------------------
 
 /// The value of `key` in the object at `object`. A repeated key is malformed, as in serde.
@@ -261,33 +252,6 @@ fn bert_flags(norm: std.json.Cursor) -> BertFlags fails { std.json.Bad, BadToken
     let strip_accents = lowercase
     if json_opt(norm, "strip_accents")? is .Some(c) { strip_accents = c.as_bool()? }
     BertFlags { lowercase, clean_text, handle_chinese_chars, strip_accents }
-}
-
-/// The vocab, the unk id and the rest of a WordPiece model.
-fn parse_word_piece(root: std.json.Cursor, model: std.json.Cursor, vocab_json: [u8]) -> (VocabTable, u32, Model) fails { std.json.Bad, BadTokenizer } {
-    let norm = json_required(root, "normalizer")?
-    let norm_type = json_required(norm, "type")?.as_str()?
-    let .Some(fixed_length) = pre_tokenizer_length(json_required(root, "pre_tokenizer")?)? else {
-        fail unsupported("pre_tokenizer is not BertPreTokenizer (+ FixedLength)")
-    }
-    if norm_type != "BertNormalizer" { fail unsupported("normalizer is not BertNormalizer") }
-    let bert = bert_flags(norm)?
-    let unk_token = json_required(model, "unk_token")?.as_str()?
-    let prefix = json_required(model, "continuing_subword_prefix")?.as_str()?
-    let max_word_chars = json_required(model, "max_input_chars_per_word")?.as_u64()?
-
-    let entries: Vec<VocabEntry> = []
-    let fields = std.json.Cursor.new(vocab_json)
-    while fields.next_field()? is .Some(f) {
-        entries.push(VocabEntry { key: f.key_str()?, id: json_u32(f.value)? })
-    }
-    let vocab = table_new(move entries)
-    let cont = table_new([
-        VocabEntry { key: e.key[prefix.len()..e.key.len()].clone(), id: e.id }
-        for e in vocab.entries if e.key.starts_with(prefix)
-    ])
-    let .Some(unk_id) = table_get(vocab, unk_token) else { fail unsupported("unk_token is not in the vocab") }
-    (vocab, unk_id, .WordPiece(WordPiece { bert, cont, max_word_chars, fixed_length }))
 }
 
 fn parse_tokenizer(bytes: [u8]) -> Tokenizer fails { std.json.Bad, BadTokenizer, std.Malformed } {
@@ -506,56 +470,6 @@ fn is_punct(c: u32) -> bool {
         || (c >= 0x80 && ucd_is_punctuation(c))
 }
 
-/// Greedy longest-match-first; a word that cannot be fully split is a single unk.
-fn word_to_ids(t: Tokenizer, w: WordPiece, word: str, chars: u64, mut out: Vec<u32>) {
-    if chars > w.max_word_chars {
-        out.push(t.unk_id)
-        return
-    }
-    // Most words are one piece, and nothing matches longer than the whole word.
-    if table_get(t.vocab, word) is .Some(id) {
-        out.push(id)
-        return
-    }
-    let mark = out.len()
-    let start: u64 = 0
-    while start < word.len() {
-        // One call per branch: `if` as an argument would clone the table.
-        let found = if start == 0 { table_longest(t.vocab, word, start) } else { table_longest(w.cont, word, start) }
-        let .Some((id, n)) = found else {
-            out.truncate(mark)
-            out.push(t.unk_id)
-            return
-        }
-        out.push(id)
-        start += n
-    }
-}
-
-/// Pre-tokenize and WordPiece a normalized span with no added tokens.
-fn word_piece_span(t: Tokenizer, w: WordPiece, span: [u32], mut out: Vec<u32>) {
-    let word = ""
-    let chars: u64 = 0
-    for c in span {
-        let space = ucd_is_whitespace(c)
-        let punct = !space && is_punct(c)
-        if chars > 0 && (space || punct || w.fixed_length == .Some(chars)) {
-            word_to_ids(t, w, word, chars, mut out)
-            word.clear()
-            chars = 0
-        }
-        if space { continue }
-        word.push_scalar(c)
-        chars += 1
-        if punct {
-            word_to_ids(t, w, word, chars, mut out)
-            word.clear()
-            chars = 0
-        }
-    }
-    if chars > 0 { word_to_ids(t, w, word, chars, mut out) }
-}
-
 fn normalize_span(model: Model, span: str) -> Vec<u32> {
     match model {
         .WordPiece(w) => normalize(w.bert, str_chars(span)),
@@ -601,12 +515,31 @@ struct Piece {
     id: Option<u32>
 }
 
-/// Splits `text` at the leftmost-longest matches of the added tokens in `table`.
+/// Splits `text` at the leftmost-longest matches of the added tokens in `table`; empty without a match.
 fn split_added(t: Tokenizer, table: VocabTable, text: str) -> Vec<Piece> {
     let pieces: Vec<Piece> = []
     let start: u64 = 0
-    let i: u64 = 0
-    while i < text.len() {
+    let bytes: [u8] = text
+    let i: u64 = if table.entries.is_empty() { bytes.len() } else { 0 }
+    // When every key starts with one byte, as with `[`, search for just that byte.
+    let lead: Option<u8> = if !table.entries.is_empty()
+        && table.entries[0].key.byte(0) == table.entries[table.entries.len() - 1].key.byte(0)
+    {
+        .Some(table.entries[0].key.byte(0))
+    } else {
+        .None
+    }
+    while i < bytes.len() {
+        if lead is .Some(lead) {
+            i = std.bytes.find_byte(bytes, i, bytes.len(), lead)
+            if i == bytes.len() { break }
+        }
+        // No key starts with this byte.
+        let b = bytes[i].to_u64()
+        if table.starts[b] == table.starts[b + 1] {
+            i += 1
+            continue
+        }
         // A UTF-8 key cannot match starting at a continuation byte.
         let .Some((index, n)) = table_longest(table, text, i) else {
             i += 1
@@ -630,50 +563,81 @@ fn split_added(t: Tokenizer, table: VocabTable, text: str) -> Vec<Piece> {
         pieces.push(Piece { from, to, id: .Some(token.id) })
         start = to
     }
-    if start < text.len() { pieces.push(Piece { from: start, to: text.len(), id: .None }) }
+    if !pieces.is_empty() && start < text.len() { pieces.push(Piece { from: start, to: text.len(), id: .None }) }
     pieces
 }
 
-/// Raw added tokens are matched before normalization, normalized ones after it.
-fn encode(t: Tokenizer, text: str) -> Vec<u32> {
-    let out: Vec<u32> = []
-    for p in split_added(t, t.added_raw, text) {
-        if p.id is .Some(id) {
-            out.push(id)
-            continue
-        }
-        let chars = normalize_span(t.model, text[p.from..p.to])
-        if t.added_normalized.entries.is_empty() {
-            encode_span(t, chars, mut out)
-            continue
-        }
-        let normalized = chars_str(chars)
-        for q in split_added(t, t.added_normalized, normalized) {
-            if q.id is .Some(id) { out.push(id) } else { encode_span(t, str_chars(normalized[q.from..q.to]), mut out) }
-        }
+/// Encodes text without raw added tokens. The WordPiece fast path may stop once there are `limit` ids.
+fn encode_text(t: Tokenizer, text: str, limit: u64, mut out: Vec<u32>) {
+    if t.added_normalized.entries.is_empty()
+        && t.model is .WordPiece(w)
+        && w.tables is .Some(tables)
+        && w.max_word_chars > 0
+    {
+        word_piece_fast(t, w, tables, text, limit, mut out)
+        return
     }
-    out
+    let chars = normalize_span(t.model, text)
+    if t.added_normalized.entries.is_empty() {
+        encode_span(t, chars, mut out)
+        return
+    }
+    let normalized = chars_str(chars)
+    let pieces = split_added(t, t.added_normalized, normalized)
+    if pieces.is_empty() { encode_span(t, chars, mut out) }
+    for q in pieces {
+        if q.id is .Some(id) { out.push(id) } else { encode_span(t, str_chars(normalized[q.from..q.to]), mut out) }
+    }
+}
+
+/// Raw added tokens are matched before normalization, normalized ones after it.
+fn encode(t: Tokenizer, text: str, limit: u64, mut out: Vec<u32>) {
+    let pieces = split_added(t, t.added_raw, text)
+    if pieces.is_empty() { encode_text(t, text, limit, mut out) }
+    for p in pieces {
+        if p.id is .Some(id) { out.push(id) } else { encode_text(t, text[p.from..p.to], limit, mut out) }
+    }
 }
 
 /// Byte length of the first `chars` characters of `s`.
 fn prefix_bytes(s: str, chars: u64) -> u64 {
+    let b: [u8] = s
+    let at: u64 = 0
     let n: u64 = 0
-    for (at, _) in s.char_indices() {
-        if n == chars { return at }
-        n += 1
+    while at < b.len() {
+        if chars - n >= 8 && at + 8 <= b.len() && all_ascii(std.bytes.load_u64_le(b, at)) {
+            n += 8
+            at += 8
+            continue
+        }
+        if (b[at] & 0xC0) != 0x80 {
+            if n == chars { return at }
+            n += 1
+        }
+        at += 1
     }
-    s.len()
+    b.len()
 }
 
 /// Cuts `text` to `max_length * median_token_length` chars, tokenizes, keeps the
 /// first `max_length` ids and only then drops unk ids.
 pub fn Tokenizer.tokenize(t: Tokenizer, text: str, max_length: Option<u64>) -> Vec<u32> {
+    let ids: Vec<u32> = Vec.with_capacity(std.num.min(max_length ?? std.u64.MAX, text.len() / 3 + 1))
+    tokenize_into(t, text, max_length, mut ids)
+    ids
+}
+
+/// As `tokenize`, replacing what `ids` holds.
+fn tokenize_into(t: Tokenizer, text: str, max_length: Option<u64>, mut ids: Vec<u32>) {
+    ids.clear()
     let end = text.len()
-    // A product past the byte length (or u64) means no cut.
-    if max_length is .Some(max) && (t.median_token_length == 0 || max <= text.len()) {
+    // Only a text of more bytes than the product can be cut, and then the product fits.
+    if max_length is .Some(max)
+        && (t.median_token_length == 0 || (!text.is_empty() && max <= (text.len() - 1) / t.median_token_length))
+    {
         end = prefix_bytes(text, max * t.median_token_length)
     }
-    let ids = encode(t, text[0..end])
+    encode(t, text[0..end], max_length ?? std.u64.MAX, mut ids)
     if max_length is .Some(max) { ids.truncate(std.num.min(ids.len(), max)) }
-    [id for id in ids if id != t.unk_id]
+    ids.retain { id => id != t.unk_id }
 }

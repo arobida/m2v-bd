@@ -166,3 +166,97 @@ test "bad files fail" {
         }
     }
 }
+
+/// `model_pool` one element at a time, in token order.
+priv fn md_pool(m: StaticModel, ids: [u32]) -> Vec<f32> {
+    let dim = m.dim
+    let sum: Vec<f32> = Vec.filled(dim, 0.0)
+    for id in ids {
+        let row = model_row(m, id.to_u64())
+        for j in 0..dim {
+            let x = match m.dtype {
+                .F32 => std.f32.from_bits(std.bytes.load_u32_le(row, j * 4)),
+                .F16 => std.f16.from_bits(std.bytes.load_u16_le(row, j * 2)).to_f32(),
+                .I8 => row[j].to_i8().to_f32(),
+            }
+            sum[j] += x * model_weight(m, id.to_u64())
+        }
+    }
+    let denom = std.num.max(ids.len(), 1).to_f32()
+    for j in 0..dim { sum[j] /= denom }
+    if m.normalize {
+        let lanes: [f32; 16] = [0.0; 16]
+        let whole = dim - dim % 16
+        for j in 0..whole { lanes[j % 16] += sum[j] * sum[j] }
+        let sq: f32 = 0.0
+        for l in 0..16 { sq += lanes[l] }
+        for j in whole..dim { sq += sum[j] * sum[j] }
+        let norm = std.f32.max(sq.sqrt(), 0.000000000001)
+        for j in 0..dim { sum[j] /= norm }
+    }
+    sum
+}
+
+/// Four rows of `dim`; for I8, row 1 is all -128 and row 2 all 127.
+priv fn md_rows(dtype: str, dim: u64) -> MdTensor {
+    let vals: Vec<u64> = []
+    for i in 0..4 * dim {
+        let h = (i * 2654435761 + 12345) % 4294967296
+        let v = if dtype == "F32" {
+            // Finite, with exponents far enough apart that the order of adds shows.
+            (h % 0x800000 + (110 + h / 7 % 30) * 0x800000).to_u32()
+        } else if dtype == "F16" {
+            (h % 0x400 + (5 + h / 7 % 20) * 0x400).to_u32()
+        } else if i / dim == 1 {
+            128
+        } else if i / dim == 2 {
+            127
+        } else {
+            (h / 65536 % 256).to_u32()
+        }
+        vals.push(v.to_u64())
+    }
+    let width = if dtype == "F32" { 4 } else if dtype == "F16" { 2 } else { 1 }
+    md_t("embeddings", dtype, "[4,$dim]", width, vals)
+}
+
+test "pooling matches a scalar reference bit for bit" {
+    let dims: [u64; 6] = [1, 7, 8, 33, 64, 130]
+    let counts: [u64; 5] = [0, 1, 3, 9, 300]
+    let dtypes = ["F32", "F16", "I8"]
+    for d in 0..3 {
+        for dim in dims {
+            for weighted in 0..2 {
+                let tensors: Vec<MdTensor> = [md_rows(dtypes[d], dim)]
+                if weighted == 1 { tensors.push(md_f32("weights", "[4]", [0.1, 1.7, -0.3, 3.0])) }
+                let m = md_load(tensors, "{}")?
+                for count in counts {
+                    // Mixed rows, then one row repeated, to reach the integer extremes.
+                    for one in 0..3 {
+                        let ids: Vec<u32> = []
+                        for i in 0..count {
+                            ids.push(if one == 0 { ((i * 7 + i / 5) % 4).to_u32() } else { one.to_u32() })
+                        }
+                        let got: Vec<f32> = Vec.filled(dim, 0.0)
+                        model_pool(m, ids, mut got)
+                        let want = md_pool(m, ids)
+                        for j in 0..dim { assert got[j].to_bits() == want[j].to_bits() }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "a batch is the vectors of its texts in a row" {
+    let m = md_load([md_emb()], "{}")?
+    let words: [str; 4] = ["a", "b c", "", "zzz c"]
+    provide { std.tasks.PoolTasks } {
+        for n in [0u64, 1, BATCH_ROWS, 2 * BATCH_ROWS + 3] {
+            let texts: Vec<str> = Vec.from_fn(n) { i => words[i % 4].clone() }
+            let want: Vec<f32> = []
+            for text in texts { for x in m.encode(text) { want.push(x) } }
+            assert m.encode_batch(texts) == want
+        }
+    }
+}

@@ -1,0 +1,339 @@
+namespace m2v_bd
+
+struct WordPiece {
+    bert: BertFlags
+    /// Continuation pieces, without their prefix.
+    cont: VocabTable
+    max_word_chars: u64
+    /// Chunk length of the FixedLength step, if the pipeline has one.
+    fixed_length: Option<u64>
+    /// Without them, only the slow path runs.
+    tables: Option<PieceTables>
+}
+
+/// The vocab, the unk id and the rest of a WordPiece model.
+fn parse_word_piece(root: std.json.Cursor, model: std.json.Cursor, vocab_json: [u8]) -> (VocabTable, u32, Model) fails { std.json.Bad, BadTokenizer } {
+    let norm = json_required(root, "normalizer")?
+    let norm_type = json_required(norm, "type")?.as_str()?
+    let .Some(fixed_length) = pre_tokenizer_length(json_required(root, "pre_tokenizer")?)? else {
+        fail unsupported("pre_tokenizer is not BertPreTokenizer (+ FixedLength)")
+    }
+    if norm_type != "BertNormalizer" { fail unsupported("normalizer is not BertNormalizer") }
+    let bert = bert_flags(norm)?
+    let unk_token = json_required(model, "unk_token")?.as_str()?
+    let prefix = json_required(model, "continuing_subword_prefix")?.as_str()?
+    let max_word_chars = json_required(model, "max_input_chars_per_word")?.as_u64()?
+
+    let entries: Vec<VocabEntry> = []
+    let fields = std.json.Cursor.new(vocab_json)
+    while fields.next_field()? is .Some(f) {
+        entries.push(VocabEntry { key: f.key_str()?, id: json_u32(f.value)? })
+    }
+    let vocab = table_new(move entries)
+    let cont = table_new([
+        VocabEntry { key: e.key[prefix.len()..e.key.len()].clone(), id: e.id }
+        for e in vocab.entries if e.key.starts_with(prefix)
+    ])
+    let .Some(unk_id) = table_get(vocab, unk_token) else { fail unsupported("unk_token is not in the vocab") }
+    let tables = piece_tables(vocab, cont)
+    (vocab, unk_id, .WordPiece(WordPiece { bert, cont, max_word_chars, fixed_length, tables }))
+}
+
+// --- piece tables ------------------------------------------------------------
+
+/// Longest piece a table holds.
+const MAX_PIECE: u64 = 16
+
+const MAX_PROBES: u64 = 32
+
+/// A piece's bytes packed little-endian and zero-padded, with its length.
+@derive(Copy)
+struct PieceSlot {
+    lo: u64
+    hi: u64
+    len: u32
+    id: u32
+}
+
+/// Open-addressing hash from the pieces of up to `MAX_PIECE` bytes to their ids.
+struct PieceTable {
+    /// 0 is an empty slot, else 0x80 and 7 hash bits. A power of two long, at most a quarter full.
+    tags: Vec<u8>
+    slots: Vec<PieceSlot>
+    shift: u64
+}
+
+struct PieceTables {
+    first: PieceTable
+    cont: PieceTable
+}
+
+fn piece_tables(vocab: VocabTable, cont: VocabTable) -> Option<PieceTables> {
+    let .Some(first) = piece_table(vocab) else { return .None }
+    let .Some(rest) = piece_table(cont) else { return .None }
+    .Some(PieceTables { first, cont: rest })
+}
+
+/// The hash's home slot is its top bits, its tag the 7 below.
+@inline(always)
+fn piece_hash(lo: u64, hi: u64) -> u64 {
+    (lo ^ hi.wrapping_mul(0xC2B2AE3D27D4EB4F)).wrapping_mul(0x9E3779B97F4A7C15)
+}
+
+fn piece_table(vocab: VocabTable) -> Option<PieceTable> {
+    let size: u64 = 16
+    let bits: u64 = 4
+    while size < 4 * vocab.entries.len() {
+        size *= 2
+        bits += 1
+    }
+    let tags: Vec<u8> = Vec.filled(size, 0)
+    let slots: Vec<PieceSlot> = Vec.filled(size, PieceSlot { lo: 0, hi: 0, len: 0, id: 0 })
+    let shift = 64 - bits
+    for e in vocab.entries {
+        let key: [u8] = e.key
+        if key.is_empty() || key.len() > MAX_PIECE { continue }
+        let lo = load_word(key, 0)
+        let hi = load_word(key, 8)
+        let h = piece_hash(lo, hi)
+        let i = h >> shift
+        let probes: u64 = 1
+        while tags[i] != 0 {
+            // Keys are untrusted: colliding ones would make every lookup walk them all.
+            if probes == MAX_PROBES { return .None }
+            probes += 1
+            i = (i + 1) & (size - 1)
+        }
+        tags[i] = ((h >> (shift - 7)) & 0x7F).to_u8() | 0x80
+        slots[i] = PieceSlot { lo, hi, len: key.len().to_u32(), id: e.id }
+    }
+    .Some(PieceTable { tags, slots, shift })
+}
+
+/// The id of the `len`-byte piece packed into `(lo, hi)`, zero past `len`.
+@inline(always)
+fn PieceTable.get(p: PieceTable, lo: u64, hi: u64, len: u64) -> Option<u32> {
+    let h = piece_hash(lo, hi)
+    let tag = ((h >> (p.shift - 7)) & 0x7F).to_u8() | 0x80
+    let mask = p.tags.len() - 1
+    let i = h >> p.shift
+    // No piece sits further from its home, however long the run of full slots.
+    for _ in 0..MAX_PROBES {
+        let t = p.tags[i]
+        if t == tag {
+            let s = p.slots[i]
+            if s.lo == lo && s.hi == hi && s.len.to_u64() == len { return .Some(s.id) }
+        } else if t == 0 {
+            break
+        }
+        i = (i + 1) & mask
+    }
+    .None
+}
+
+// --- ASCII fast path ---------------------------------------------------------
+
+/// The 8 bytes from `at`, little-endian, zero past the end.
+@inline(always)
+fn load_word(b: [u8], at: u64) -> u64 {
+    if at + 8 <= b.len() { return std.bytes.load_u64_le(b, at) }
+    if at >= b.len() { return 0 }
+    // The last 8 bytes, less those before `at`.
+    if b.len() >= 8 { return std.bytes.load_u64_le(b, b.len() - 8) >> (8 * (at + 8 - b.len())) }
+    let n: u64 = 0
+    let k = b.len()
+    while k > at {
+        k -= 1
+        n = (n << 8) | b[k].to_u64()
+    }
+    n
+}
+
+@inline(always)
+fn all_ascii(x: u64) -> bool { (x & 0x8080808080808080) == 0 }
+
+/// The number of leading ASCII letters and digits of the 8 bytes in `x`, and
+/// `x` with those letters lowercased.
+///
+/// With the high bit masked off no sum carries between bytes: adding `0x80 - lo`
+/// sets it when the byte is `>= lo`. Bit 0x20 folds `A-Z` onto `a-z`.
+@inline(always)
+fn scan_alnum(x: u64) -> (u64, u64) {
+    let high: u64 = 0x8080808080808080
+    let low7 = x & 0x7F7F7F7F7F7F7F7F
+    let folded = low7 | 0x2020202020202020
+    // 'a', 'z' + 1, '0', '9' + 1
+    // The `^` masks negate the second sum of each pair, and `x`.
+    let letters = folded.wrapping_add(0x1F1F1F1F1F1F1F1F) & (folded.wrapping_add(0x0505050505050505) ^ std.u64.MAX)
+    let digits = low7.wrapping_add(0x5050505050505050) & (low7.wrapping_add(0x4646464646464646) ^ std.u64.MAX)
+    let ascii = x ^ std.u64.MAX
+    let other = ((letters | digits) & ascii & high) ^ high
+    (other.trailing_zeros() >> 3, x | ((letters & ascii & high) >> 2))
+}
+
+/// The low `n` bytes of `x`, all of it from 8 on.
+@inline(always)
+fn low_bytes(x: u64, n: u64) -> u64 {
+    if n >= 8 { x } else { x & ((1 << (8 * n)) - 1) }
+}
+
+@inline(always)
+fn is_ascii_space(b: u8) -> bool { b == ' ' || b == '\n' || b == '\t' || b == '\r' }
+
+@inline(always)
+fn ends_word(b: u8) -> bool {
+    // A bit for each of ASCII whitespace and punctuation: bytes 0..64, then 64..128.
+    let set: u64 = if b < 64 { 0xFC00FFFF00002600 } else { 0x78000001F8000001 }
+    b < 0x80 && ((set >> (b & 63).to_u64()) & 1) != 0
+}
+
+/// Greedy longest-match-first over an `n`-byte word packed into `(lo, hi)`.
+@inline(always)
+fn split_piece(t: Tokenizer, tables: PieceTables, word_lo: u64, word_hi: u64, word_len: u64, mut out: Vec<u32>) {
+    let mark = out.len()
+    let first = true
+    let (lo, hi, n) = (word_lo, word_hi, word_len)
+    while n > 0 {
+        let len = n
+        let found: Option<u32> = .None
+        while len > 0 {
+            let a = low_bytes(lo, len)
+            let b = if len > 8 { low_bytes(hi, len - 8) } else { 0 }
+            found = if first { tables.first.get(a, b, len) } else { tables.cont.get(a, b, len) }
+            if found is .Some(_) { break }
+            len -= 1
+        }
+        let .Some(id) = found else {
+            out.truncate(mark)
+            out.push(t.unk_id)
+            return
+        }
+        out.push(id)
+        first = false
+        n -= len
+        if n == 0 { break }
+        // Drop the `len` bytes just matched.
+        if len >= 8 {
+            lo = hi >> (8 * (len - 8))
+            hi = 0
+        } else {
+            lo = (lo >> (8 * len)) | (hi << (64 - 8 * len))
+            hi >>= 8 * len
+        }
+    }
+}
+
+/// Where the slow path started before `at` may hand back: at ASCII whitespace,
+/// which ends words and which no combining mark moves across.
+fn slow_end(b: [u8], at: u64) -> u64 {
+    for j in at..b.len() {
+        // Not before more non-ASCII, to not allocate for every word of such a text.
+        if is_ascii_space(b[j]) && (b.len() - j <= 8 || all_ascii(std.bytes.load_u64_le(b, j + 1))) {
+            return j
+        }
+    }
+    b.len()
+}
+
+/// Normalization, pre-tokenization and lookup in one pass over ASCII words,
+/// with anything else left to `word_piece_span`. `max_word_chars` must not be 0.
+fn word_piece_fast(t: Tokenizer, w: WordPiece, tables: PieceTables, span: str, limit: u64, mut out: Vec<u32>) {
+    let b: [u8] = span
+    let longest = std.num.min(MAX_PIECE, std.num.min(w.max_word_chars, w.fixed_length ?? MAX_PIECE))
+    let lowercase = w.bert.lowercase
+    let i: u64 = 0
+    while i < b.len() && out.len() < limit {
+        let c = b[i]
+        if c == ' ' {
+            i += 1
+            continue
+        }
+        let raw = load_word(b, i)
+        let (n, lowered) = scan_alnum(raw)
+        if n == 0 {
+            if is_ascii_space(c) {
+                i += 1
+                continue
+            }
+            if ends_word(c) {
+                out.push(tables.first.get(c.to_u64(), 0, 1) ?? t.unk_id)
+                i += 1
+                continue
+            }
+        } else {
+            let lo = low_bytes(if lowercase { lowered } else { raw }, n)
+            let hi: u64 = 0
+            if n == 8 {
+                let raw = load_word(b, i + 8)
+                let (m, lowered) = scan_alnum(raw)
+                hi = low_bytes(if lowercase { lowered } else { raw }, m)
+                n += m
+            }
+            let end = i + n
+            if n <= longest && (end == b.len() || ends_word(b[end])) {
+                if tables.first.get(lo, hi, n) is .Some(id) {
+                    out.push(id)
+                } else {
+                    split_piece(t, tables, lo, hi, n, mut out)
+                }
+                i = end
+                continue
+            }
+        }
+        let end = slow_end(b, i)
+        word_piece_span(t, w, normalize(w.bert, str_chars(span[i..end])), mut out)
+        i = end
+    }
+}
+
+// --- BertPreTokenizer and WordPiece ------------------------------------------
+
+/// Greedy longest-match-first; a word that cannot be fully split is a single unk.
+fn word_to_ids(t: Tokenizer, w: WordPiece, word: str, chars: u64, mut out: Vec<u32>) {
+    if chars > w.max_word_chars {
+        out.push(t.unk_id)
+        return
+    }
+    // Most words are one piece, and nothing matches longer than the whole word.
+    if table_get(t.vocab, word) is .Some(id) {
+        out.push(id)
+        return
+    }
+    let mark = out.len()
+    let start: u64 = 0
+    while start < word.len() {
+        // One call per branch: `if` as an argument would clone the table.
+        let found = if start == 0 { table_longest(t.vocab, word, start) } else { table_longest(w.cont, word, start) }
+        let .Some((id, n)) = found else {
+            out.truncate(mark)
+            out.push(t.unk_id)
+            return
+        }
+        out.push(id)
+        start += n
+    }
+}
+
+/// Pre-tokenize and WordPiece a normalized span with no added tokens.
+fn word_piece_span(t: Tokenizer, w: WordPiece, span: [u32], mut out: Vec<u32>) {
+    let word = ""
+    let chars: u64 = 0
+    for c in span {
+        let space = ucd_is_whitespace(c)
+        let punct = !space && is_punct(c)
+        if chars > 0 && (space || punct || w.fixed_length == .Some(chars)) {
+            word_to_ids(t, w, word, chars, mut out)
+            word.clear()
+            chars = 0
+        }
+        if space { continue }
+        word.push_scalar(c)
+        chars += 1
+        if punct {
+            word_to_ids(t, w, word, chars, mut out)
+            word.clear()
+            chars = 0
+        }
+    }
+    if chars > 0 { word_to_ids(t, w, word, chars, mut out) }
+}

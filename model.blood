@@ -149,34 +149,110 @@ pub fn Encoder.from_bytes(tokenizer: [u8], move model: Vec<u8>, config: [u8], qu
     }
 }
 
-/// The bytes of the row `tok` uses.
-priv fn model_row(m: StaticModel, tok: u64) -> [u8] from { m } {
+/// Where the row `tok` uses starts in `file`, with elements of `size` bytes.
+@inline(always)
+priv fn row_at(m: StaticModel, tok: u64, size: u64) -> u64 {
     let row = if m.mapping is .Some(map) && tok < map.len() { map[tok] } else { tok }
-    let size = m.dim * match m.dtype { .F32 => 4, .F16 => 2, .I8 => 1 }
-    let at = m.begin + row * size
-    m.file[at..at + size]
+    m.begin + row * m.dim * size
 }
 
-/// Adds `row`, times `scale`, to `sum`.
-priv fn add_scaled(mut sum: [f32], dtype: RowType, row: [u8], scale: f32) {
-    let n = sum.len()
-    let whole = match dtype { .I8 => 0, _ => n / 8 * 8 }
-    let by = std.simd.f32x8.splat(scale)
-    for i in 0..whole / 8 {
-        let x = match dtype {
-            .F32 => std.simd.f32x8.load(row, i * 32),
-            _ => std.simd.f16x8.to_f32(std.simd.f16x8.load(row, i * 16)),
-        }
-        let to = std.simd.f32x8.add(std.simd.f32x8.load_slice(sum, i * 8), std.simd.f32x8.mul(x, by))
-        std.simd.f32x8.store_slice(to, mut sum, i * 8)
+/// The bytes of the row `tok` uses.
+priv fn model_row(m: StaticModel, tok: u64) -> [u8] from { m } {
+    let size: u64 = match m.dtype { .F32 => 4, .F16 => 2, .I8 => 1 }
+    let at = row_at(m, tok, size)
+    m.file[at..at + m.dim * size]
+}
+
+/// Columns summed per pass over the tokens: as many as fit in registers.
+const COLUMNS: u64 = 64
+
+/// `row[j]` as a float.
+@inline(always)
+priv fn row_value(dtype: RowType, row: [u8], j: u64) -> f32 {
+    match dtype {
+        .F32 => std.f32.from_bits(std.bytes.load_u32_le(row, j * 4)),
+        .F16 => std.f16.from_bits(std.bytes.load_u16_le(row, j * 2)).to_f32(),
+        .I8 => row[j].to_i8().to_f32(),
     }
-    for j in whole..n {
-        let x = match dtype {
-            .F32 => std.f32.from_bits(std.bytes.load_u32_le(row, j * 4)),
-            .F16 => std.f16.from_bits(std.bytes.load_u16_le(row, j * 2)).to_f32(),
-            .I8 => row[j].to_i8().to_f32(),
+}
+
+/// Adds the weighted rows of `ids` to `sum`, a pass over the tokens for every
+/// `COLUMNS` elements. Each element adds up in token order, to round as Rust does.
+priv fn add_rows(mut sum: [f32], m: StaticModel, ids: [u32]) {
+    let whole = if m.dtype is .I8 { 0 } else { sum.len() - sum.len() % COLUMNS }
+    let half = m.dtype is .F16
+    for block in 0..whole / COLUMNS {
+        let from = block * COLUMNS
+        let acc: [simd<f32, 8>; 8] = [std.simd.f32x8.splat(0.0); 8]
+        for id in ids {
+            let tok = id.to_u64()
+            let by = std.simd.f32x8.splat(model_weight(m, tok))
+            // Slices of constant length need no bounds check per load.
+            if half {
+                let at = row_at(m, tok, 2) + from * 2
+                let row = m.file[at..at + COLUMNS * 2]
+                for k in 0..8 {
+                    let x = std.simd.f16x8.to_f32(std.simd.f16x8.load(row, k * 16))
+                    acc[k] = std.simd.f32x8.add(acc[k], std.simd.f32x8.mul(x, by))
+                }
+            } else {
+                let at = row_at(m, tok, 4) + from * 4
+                let row = m.file[at..at + COLUMNS * 4]
+                for k in 0..8 {
+                    let x = std.simd.f32x8.load(row, k * 32)
+                    acc[k] = std.simd.f32x8.add(acc[k], std.simd.f32x8.mul(x, by))
+                }
+            }
         }
-        sum[j] += x * scale
+        for k in 0..8 { std.simd.f32x8.store_slice(acc[k], mut sum, from + k * 8) }
+    }
+    if whole == sum.len() { return }
+    for id in ids {
+        let tok = id.to_u64()
+        let row = model_row(m, tok)
+        let by = model_weight(m, tok)
+        for j in whole..sum.len() { sum[j] += row_value(m.dtype, row, j) * by }
+    }
+}
+
+/// As `add_rows` for unweighted I8 rows, in integers. At most `INT_CHUNK` ids.
+priv fn add_int(mut sum: [f32], m: StaticModel, ids: [u32]) {
+    let whole = sum.len() - sum.len() % COLUMNS
+    for block in 0..whole / COLUMNS {
+        let from = block * COLUMNS
+        let acc: [simd<i32, 8>; 8] = [std.simd.i32x8.splat(0); 8]
+        let done: u64 = 0
+        while done < ids.len() {
+            // As many rows of -128..=127 as an i16 lane holds.
+            let end = std.num.min(done + 256, ids.len())
+            let low: [simd<i16, 16>; 4] = [std.simd.i16x16.splat(0); 4]
+            for id in ids[done..end] {
+                let at = row_at(m, id.to_u64(), 1) + from
+                let row = m.file[at..at + COLUMNS]
+                for k in 0..4 {
+                    let x = std.simd.i16x16.widen_i8(std.simd.i8x16.load(row, k * 16))
+                    low[k] = std.simd.i16x16.wrapping_add(low[k], x)
+                }
+            }
+            for k in 0..4 {
+                let lanes = std.simd.i16x16.to_array(low[k])
+                for h in 0..2 {
+                    let x = std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(lanes, h * 8))
+                    acc[k * 2 + h] = std.simd.i32x8.wrapping_add(acc[k * 2 + h], x)
+                }
+            }
+            done = end
+        }
+        for k in 0..8 {
+            let at = from + k * 8
+            let to = std.simd.f32x8.add(std.simd.f32x8.load_slice(sum, at), std.simd.i32x8.to_f32(acc[k]))
+            std.simd.f32x8.store_slice(to, mut sum, at)
+        }
+    }
+    for j in whole..sum.len() {
+        let acc: i32 = 0
+        for id in ids { acc += model_row(m, id.to_u64())[j].to_i8().to_i32() }
+        sum[j] += acc.to_f32()
     }
 }
 
@@ -185,47 +261,72 @@ priv fn model_weight(m: StaticModel, tok: u64) -> f32 {
     1.0
 }
 
-/// The mean of the rows of `ids`, L2-normalized if the model says so.
-priv fn model_pool(m: StaticModel, ids: [u32]) -> Vec<f32> {
+/// Divides `xs` by `by`.
+priv fn divide(mut xs: [f32], by: f32) {
+    let whole = xs.len() - xs.len() % 8
+    let all = std.simd.f32x8.splat(by)
+    for i in 0..whole / 8 {
+        std.simd.f32x8.store_slice(std.simd.f32x8.div(std.simd.f32x8.load_slice(xs, i * 8), all), mut xs, i * 8)
+    }
+    for j in whole..xs.len() { xs[j] /= by }
+}
+
+/// Adds to the zeros of `sum` the mean of the rows of `ids`, L2-normalized if the model says so.
+priv fn model_pool(m: StaticModel, ids: [u32], mut sum: [f32]) {
     let dim = m.dim
-    let sum: Vec<f32> = Vec.filled(dim, 0.0)
     if m.dtype is .I8 && m.weights is .None {
-        let acc: Vec<i32> = Vec.filled(dim, 0)
-        for i in 0..ids.len() {
-            let row = model_row(m, ids[i].to_u64())
-            for j in 0..dim { acc[j] += row[j].to_i8().to_i32() }
-            if (i + 1) % INT_CHUNK == 0 || i + 1 == ids.len() {
-                for j in 0..dim {
-                    sum[j] += acc[j].to_f32()
-                    acc[j] = 0
-                }
-            }
+        let done: u64 = 0
+        while done < ids.len() {
+            let end = std.num.min(done + INT_CHUNK, ids.len())
+            add_int(mut sum, m, ids[done..end])
+            done = end
         }
     } else {
-        for id in ids {
-            let tok = id.to_u64()
-            add_scaled(mut sum, m.dtype, model_row(m, tok), model_weight(m, tok))
-        }
+        add_rows(mut sum, m, ids)
     }
 
-    let denom = std.num.max(ids.len(), 1).to_f32()
-    for j in 0..dim { sum[j] /= denom }
+    divide(mut sum, std.num.max(ids.len(), 1).to_f32())
     if m.normalize {
         // Sum the squares in 16 lanes, then the tail, to round as Rust does.
-        let lanes: [f32; 16] = [0.0; 16]
+        let low = std.simd.f32x8.splat(0.0)
+        let high = low
         let whole = dim - dim % 16
-        for j in 0..whole { lanes[j % 16] += sum[j] * sum[j] }
+        for i in 0..whole / 16 {
+            let a = std.simd.f32x8.load_slice(sum, i * 16)
+            let b = std.simd.f32x8.load_slice(sum, i * 16 + 8)
+            low = std.simd.f32x8.add(low, std.simd.f32x8.mul(a, a))
+            high = std.simd.f32x8.add(high, std.simd.f32x8.mul(b, b))
+        }
         let sq: f32 = 0.0
-        for l in 0..16 { sq += lanes[l] }
+        for lanes in [std.simd.f32x8.to_array(low), std.simd.f32x8.to_array(high)] {
+            for l in 0..8 { sq += lanes[l] }
+        }
         for j in whole..dim { sq += sum[j] * sum[j] }
-        let norm = std.f32.max(sq.sqrt(), 0.000000000001)
-        for j in 0..dim { sum[j] /= norm }
+        divide(mut sum, std.f32.max(sq.sqrt(), 0.000000000001))
     }
-    sum
 }
 
 /// Embeds one text with the model's `max_length` and `normalize` settings.
 pub fn StaticModel.encode(m: StaticModel, text: str) -> Vec<f32> {
     let ids = m.tokenizer.tokenize(text, m.max_length)
-    model_pool(m, ids)
+    let row: Vec<f32> = Vec.filled(m.dim, 0.0)
+    model_pool(m, ids, mut row)
+    row
+}
+
+/// Texts a thread embeds with one id buffer.
+const BATCH_ROWS: u64 = 32
+
+/// As `encode` for many texts, on all threads: their vectors one after another.
+pub fn StaticModel.encode_batch(m: StaticModel, texts: [str]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let out: Vec<f32> = Vec.filled(texts.len() * m.dim, 0.0)
+    if out.is_empty() { return out }
+    std.tasks.par_for_chunks_mut(mut out, BATCH_ROWS * m.dim) { chunk, rows =>
+        let ids: Vec<u32> = []
+        for r in 0..rows.len() / m.dim {
+            tokenize_into(m.tokenizer, texts[chunk * BATCH_ROWS + r], m.max_length, mut ids)
+            model_pool(m, ids, mut rows[r * m.dim..(r + 1) * m.dim])
+        }
+    }
+    out
 }

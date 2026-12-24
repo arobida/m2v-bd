@@ -10,6 +10,85 @@ struct Unigram {
     unk_score: f64
     /// Ids of the 256 `<0xXX>` pieces, under byte fallback.
     byte_ids: Option<Vec<Option<u32>>>
+    trie: Trie
+}
+
+// --- trie --------------------------------------------------------------------
+
+/// The pieces as a trie. Nodes are numbered breadth first, so the children of
+/// node `n` are the nodes `first[n]..first[n + 1]`, sorted by their `label` byte.
+/// Node 0 is the root, so it also stands for "no child".
+struct Trie {
+    /// The root's child for each byte.
+    root: Vec<u32>
+    first: Vec<u32>
+    label: Vec<u8>
+    /// Id of the piece ending at each node, or `NO_PIECE`.
+    id: Vec<u32>
+}
+
+/// Real ids are smaller.
+const NO_PIECE: u32 = std.u32.MAX
+
+fn trie_new(pieces: VocabTable) -> Trie fails { BadTokenizer } {
+    let bytes: u64 = 0
+    for e in pieces.entries { bytes += e.key.len() }
+    // At most a node per key byte besides the root, so node numbers fit u32.
+    if bytes >= std.u32.MAX.to_u64() { fail unsupported("vocab is too large") }
+    let first: Vec<u32> = []
+    let label: Vec<u8> = [0]
+    let id: Vec<u32> = []
+    // The sorted entries under each node.
+    let ranges: Vec<(u32, u32)> = [(0, pieces.entries.len().to_u32())]
+    let depth: u64 = 0
+    let level_end: u64 = 1
+    let node: u64 = 0
+    while node < label.len() {
+        if node == level_end {
+            depth += 1
+            level_end = label.len()
+        }
+        let (lo, hi) = ranges[node]
+        let at = lo.to_u64()
+        let end = hi.to_u64()
+        // A key of exactly `depth` bytes sorts first.
+        let piece = NO_PIECE
+        if at < end && pieces.entries[at].key.len() == depth {
+            piece = pieces.entries[at].id
+            at += 1
+        }
+        id.push(piece)
+        first.push(label.len().to_u32())
+        while at < end {
+            let byte = pieces.entries[at].key.byte(depth)
+            let from = at
+            at += 1
+            while at < end && pieces.entries[at].key.byte(depth) == byte { at += 1 }
+            label.push(byte)
+            ranges.push((from.to_u32(), at.to_u32()))
+        }
+        node += 1
+    }
+    first.push(label.len().to_u32())
+    let root: Vec<u32> = Vec.filled(256, 0)
+    for child in first[0]..first[1] { root[label[child.to_u64()].to_u64()] = child }
+    Trie { root, first, label, id }
+}
+
+/// The child of `node` along `byte`, or 0.
+fn Trie.child(t: Trie, node: u64, byte: u8) -> u64 {
+    if node == 0 { return t.root[byte.to_u64()].to_u64() }
+    let a = t.first[node].to_u64()
+    let b = t.first[node + 1].to_u64()
+    while b - a > 8 {
+        let mid = a + (b - a) / 2
+        if t.label[mid] <= byte { a = mid } else { b = mid }
+    }
+    while a < b {
+        if t.label[a] == byte { return a }
+        a += 1
+    }
+    0
 }
 
 // --- numbers -----------------------------------------------------------------
@@ -138,7 +217,8 @@ fn parse_unigram(root: std.json.Cursor, model: std.json.Cursor, vocab_json: [u8]
     let byte_fallback = false
     if json_field(model, "byte_fallback")? is .Some(c) { byte_fallback = c.as_bool()? }
     let byte_ids: Option<Vec<Option<u32>>> = if byte_fallback { .Some(byte_piece_ids(vocab)) } else { .None }
-    (vocab, unk_id, .Unigram(Unigram { pipeline, scores, unk_score: lowest - 10.0, byte_ids }))
+    let trie = trie_new(vocab)?
+    (vocab, unk_id, .Unigram(Unigram { pipeline, scores, unk_score: lowest - 10.0, byte_ids, trie }))
 }
 
 /// The best known way to reach a byte position.
@@ -188,23 +268,18 @@ fn narrow(pieces: VocabTable, lo: u64, hi: u64, depth: u64, min: u32) -> u64 {
 }
 
 fn viterbi(t: Tokenizer, u: Unigram, text: str, mut out: Vec<u32>) {
-    let pieces = t.vocab.entries.view_of()
     let best: Vec<Option<BestPath>> = Vec.filled(text.len() + 1, .None)
     for (start, _) in text.char_indices() {
         let so_far: f64 = if best[start] is .Some(p) { p.score } else { 0.0 }
         let next = start + std.text.scalar_len(text.byte(start))
         let single = false
-        let lo: u64 = 0
-        let hi = pieces.len()
+        let node: u64 = 0
         for at in start..text.len() {
-            let byte = text.byte(at).to_u32()
-            lo = narrow(t.vocab, lo, hi, at - start, byte)
-            hi = narrow(t.vocab, lo, hi, at - start, byte + 1)
-            if lo == hi { break }
-            // The shortest key of the range sorts first, so it is the piece ending here, if any.
-            let end = at + 1
-            if pieces[lo].key.len() == end - start {
-                let id = pieces[lo].id
+            node = u.trie.child(node, text.byte(at))
+            if node == 0 { break }
+            let id = u.trie.id[node]
+            if id != NO_PIECE {
+                let end = at + 1
                 relax(mut best, end, BestPath { score: u.scores[id.to_u64()] + so_far, starts_at: start, id })
                 if end == next { single = true }
             }

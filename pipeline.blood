@@ -289,11 +289,16 @@ fn space_run(chars: [u32], at: u64) -> u64 {
     end - at
 }
 
-fn apply_step(step: Step, chars: [u32]) -> Vec<u32> {
+fn apply_step(step: Step, move chars: Vec<u32>) -> Vec<u32> {
     match step {
         .Bert(flags) => normalize(flags, chars),
-        .Replace { from, to } => replace_all(chars, to) { k =>
-            if from.len() <= chars.len() - k && std.slice.eq(chars[k..k + from.len()], from) { from.len() } else { 0 }
+        // A model may have dozens of these, and most match nothing: then no copy.
+        .Replace { from, to } => if !chars.contains(from[0]) {
+            chars
+        } else {
+            replace_all(chars, to) { k =>
+                if from.len() <= chars.len() - k && std.slice.eq(chars[k..k + from.len()], from) { from.len() } else { 0 }
+            }
         },
         .Spaces { to } => replace_all(chars, to) { k => space_run(chars, k) },
         .DoubleSpaces { to } => replace_all(chars, to) { k =>
@@ -319,7 +324,7 @@ fn apply_step(step: Step, chars: [u32]) -> Vec<u32> {
 
 fn Pipeline.normalize(p: Pipeline, span: str) -> Vec<u32> {
     let chars = str_chars(span)
-    for step in p.steps { chars = apply_step(step, chars) }
+    for step in p.steps { chars = apply_step(step, move chars) }
     chars
 }
 

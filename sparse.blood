@@ -14,7 +14,8 @@ pub struct SparseModel {
     priv max_length: Option<u64>,
     priv k1: f32,
     priv saturation: f32,
-    priv norm_coefficient: f32,
+    /// What each token weighs in a query: its `diagonal` to the power `norm_coefficient`.
+    priv query_weights: Vec<f32>,
     priv length_exponent: f32,
     priv pool_exponent: f32,
 }
@@ -84,6 +85,8 @@ priv fn sparse_load(move tokenizer: Tokenizer, file: SafeTensors, model: [u8], c
 
     let k1 = finite_f32("k1", config_number(config, "k1")?)?
     if k1 < 0.0 { fail model_error("k1 must not be negative") }
+    let norm = finite_f32("norm_coefficient", config_number(config, "norm_coefficient")?)?
+    let query_weights: Vec<f32> = [if own > 0.0 { std.f32.pow(own, norm) } else { 0.0 } for own in diagonal]
     SparseModel {
         tokenizer,
         indptr,
@@ -93,7 +96,7 @@ priv fn sparse_load(move tokenizer: Tokenizer, file: SafeTensors, model: [u8], c
         max_length,
         k1,
         saturation: finite_f32("k1", .Some(k1.to_f64() + 1.0))?,
-        norm_coefficient: finite_f32("norm_coefficient", config_number(config, "norm_coefficient")?)?,
+        query_weights,
         length_exponent: finite_f32("length_exponent", config_number(config, "length_exponent")?)?,
         pool_exponent: finite_f32("pool_exponent", .Some(config_number(config, "pool_exponent")? ?? DEFAULT_POOL_EXPONENT))?,
     }
@@ -103,7 +106,7 @@ priv fn sparse_load(move tokenizer: Tokenizer, file: SafeTensors, model: [u8], c
 priv fn token_counts(m: SparseModel, text: str) -> Vec<(u64, f32)> {
     let ids = m.tokenizer.tokenize(text, m.max_length)
     ids.sort()
-    let counts: Vec<(u64, f32)> = []
+    let counts: Vec<(u64, f32)> = Vec.with_capacity(ids.len())
     let at: u64 = 0
     while at < ids.len() {
         let end = at + 1
@@ -116,11 +119,10 @@ priv fn token_counts(m: SparseModel, text: str) -> Vec<(u64, f32)> {
 
 /// The square root of each distinct token's count, times its weight.
 pub fn SparseModel.encode_query(m: SparseModel, text: str) -> SparseRow {
-    let row = SparseRow { indices: [], values: [] }
-    for (id, count) in token_counts(m, text) {
-        let own = m.diagonal[id]
-        let weight: f32 = if own > 0.0 { std.f32.pow(own, m.norm_coefficient) } else { 0.0 }
-        let value = std.f32.sqrt(count) * weight
+    let counts = token_counts(m, text)
+    let row = SparseRow { indices: Vec.with_capacity(counts.len()), values: Vec.with_capacity(counts.len()) }
+    for (id, count) in counts {
+        let value = std.f32.sqrt(count) * m.query_weights[id]
         if value > 0.0 {
             row.indices.push(id)
             row.values.push(value)
@@ -131,9 +133,12 @@ pub fn SparseModel.encode_query(m: SparseModel, text: str) -> SparseRow {
 
 /// The summed codes of the tokens, normalized by length and saturated as in BM25.
 pub fn SparseModel.encode_document(m: SparseModel, text: str) -> SparseRow {
-    let parts: Vec<(u64, f32)> = []
+    let counts = token_counts(m, text)
+    let total: u64 = 0
+    for (id, _) in counts { total += m.indptr[id + 1] - m.indptr[id] }
+    let parts: Vec<(u64, f32)> = Vec.with_capacity(total)
     let length: f32 = 0.0
-    for (id, count) in token_counts(m, text) {
+    for (id, count) in counts {
         length += count * m.diagonal[id]
         for k in m.indptr[id]..m.indptr[id + 1] { parts.push((m.indices[k], count * m.data[k])) }
     }
@@ -141,7 +146,7 @@ pub fn SparseModel.encode_document(m: SparseModel, text: str) -> SparseRow {
     // The sort is stable, so each column adds up in token order, as upstream does.
     parts.sort_by_key { p => p.0 }
 
-    let row = SparseRow { indices: [], values: [] }
+    let row = SparseRow { indices: Vec.with_capacity(total), values: Vec.with_capacity(total) }
     let at: u64 = 0
     while at < parts.len() {
         let column = parts[at].0
