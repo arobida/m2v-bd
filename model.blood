@@ -351,11 +351,15 @@ priv fn core_encode_into(core: DenseCore, file: [u8], text: str, mut ids: Vec<u3
     core_pool(core, file, ids, mut row)
 }
 
+/// Longest text, in bytes, worth trying in `encode`'s 64-id stack buffer: English
+/// averages about 4.6 bytes per id, and a text that overflows is tokenized twice.
+const STACK_TEXT_BYTES: u64 = 300
+
 /// Embeds one text with the model's `max_length` and `normalize` settings.
 pub fn StaticModel.encode(m: StaticModel, text: str) -> Vec<f32> {
     let row: Vec<f32> = Vec.filled(m.core.dim, 0.0)
     let buf: [u32; 64] = [0; 64]
-    if tokenize_word_piece_stack(m.core.tokenizer, text, m.core.max_length, mut buf) is .Some(n) {
+    if text.len() <= STACK_TEXT_BYTES && tokenize_word_piece_stack(m.core.tokenizer, text, m.core.max_length, mut buf) is .Some(n) {
         core_pool(m.core, m.file, buf[0..n], mut row)
         return row
     }
