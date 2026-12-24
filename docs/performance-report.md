@@ -7,7 +7,7 @@
 
 ## 1. Benchmark Baseline Summary
 
-Blood already outperforms `model2vec-rs` across all 7 end-to-end CLI benchmarks (in both wall-clock time and peak RSS), all dense `flat` (`encode_batch`) benchmarks, code BPE, and multilingual Unigram.
+Blood already outperforms `model2vec-rs` across all 7 end-to-end CLI benchmarks (in both wall-clock time and peak RSS), all dense `flat` (`encode_batch`) benchmarks, code WordPiece, and multilingual Unigram.
 
 ### 1.1 Command Line, Start to Finish (Median)
 
@@ -45,7 +45,7 @@ Blood already outperforms `model2vec-rs` across all 7 end-to-end CLI benchmarks 
 | `potion-base-32M` | 18.3 / 17.1 (**0.94**) | 14.0 / 13.9 (**1.00**) | 22.7 / 30.0 (**1.32**) | 14.9 / 14.1 (**0.94**) | 17.0 / 18.9 (**1.11**) | 18.2 / 19.9 (**1.09**) |
 | `blink-8M-int8` | 9.8 / 7.9 (**0.81**) | 7.0 / 5.1 (**0.73**) | 14.2 / 18.2 (**1.29**) | 9.5 / 6.0 (**0.63**) | 11.2 / 10.7 (**0.95**) | 10.3 / 7.0 (**0.68**) |
 
-#### Code BPE & Multilingual Unigram (High Absolute Runtime)
+#### Code WordPiece & Multilingual Unigram (High Absolute Runtime)
 
 | Model | `queries flat` (R / B / Ratio) | `docs flat` (R / B / Ratio) | `queries batch` (R / B / Ratio) | `docs batch` (R / B / Ratio) | `queries single` (R / B / Ratio) | `docs single` (R / B / Ratio) |
 |---|---:|---:|---:|---:|---:|---:|
@@ -174,6 +174,21 @@ Callers who can use one buffer should use `encode_batch`, which avoids the probl
 | `shimmer` document docs `single` | 25.0 ms | **16.2 ms** | 1.24 | **0.83** |
 | `potion-base-2M` dense queries `batch` | 7.9 ms | **6.7 ms** | 1.32 | **1.11** |
 
+### 3.5 Code and Multilingual Encoding ([`2026-12-25-013617`](benchmarks/2026-12-25-013617/report.md))
+
+| Task | Before | After | Ratio before | Ratio after |
+|---|---:|---:|---:|---:|
+| `code-16M-v2` queries `flat` | 60.0 ms | **14.7 ms** | 0.18 | **0.04** |
+| `code-16M-v2` docs `single` | 73.9 ms | **14.9 ms** | 0.20 | **0.04** |
+| 4k code documents to JSON | 123.6 ms | **77.4 ms** | 0.29 | **0.19** |
+| `multilingual-128M` queries `single` | 200.9 ms | **173.0 ms** | 0.51 | **0.45** |
+| `multilingual-128M` docs `flat` | 66.1 ms | **57.0 ms** | 0.47 | **0.40** |
+| One text, `multilingual-128M` | 204.0 ms | **188.1 ms** | 0.16 | **0.15** |
+
+- **Fast path for code.** One added token matched in normalized text (`[PAD]`) turned the ASCII WordPiece path off for every text. [`may_match_normalized`](../tokenizer.blood) now only does so where the token could occur. It relies on no other character normalizing to `[`, which a test checks for all of Unicode.
+- **Normalizer.** Consecutive one-character `Replace` steps are composed into one map when the model loads, and `Charsmap.apply` copies runs of plain ASCII. Tests compare both with the step-by-step versions on generated texts.
+- **Loading.** Vocab keys that share their first 8 bytes are sorted by the next 8 before whole keys are compared, and the trie is built from the stored prefixes.
+
 ---
 
 ## 4. Shelved Until a Profile Points to Them
@@ -183,9 +198,10 @@ Note that Blood keeps checked arithmetic (`+`, `-`, `*`, shifts, bounds) enabled
 | Idea | Why it waits |
 |---|---|
 | Smaller [`PieceTable`](../word_piece.blood#L59) and ASCII lookup tables | A redesign without evidence that lookups are the bottleneck; `flat` already matches or beats Rust. It must keep the probe limit that guards against colliding keys |
-| Double-array trie, or direct child tables for [`Trie`](../unigram.blood#L21) | Multilingual encoding already takes 0.45–0.61× Rust's time, and building them could slow loading |
-| Hash table for [`Bpe.rank`](../bpe.blood#L93), byte-to-id table, single-symbol fast path in [`bpe_piece`](../bpe.blood#L144) | Code BPE is already about 5× faster than Rust. If it is reopened, start with the fast path, the smallest of the three |
-| Reusing buffers in [`viterbi`](../unigram.blood#L270) and [`Charsmap.apply`](../pipeline.blood#L100) | Plausible, but not profiled. An ASCII shortcut in `Charsmap` must still treat `\r\n` as one grapheme |
+| Double-array trie, or direct child tables for [`Trie`](../unigram.blood#L21) | Multilingual encoding takes 0.39–0.47× Rust's time, and building them could slow loading. A cheaper variant was tried and dropped: one 16-byte node with score, first child and id, plus an 8-bytes-at-once child search, gained nothing (0.3–2% more cycles) |
+| Adding rows in groups of 4, 8 or 16 in [`add_rows`](../model.blood#L222) | Tried and dropped: slower in most cases (4 rows: up to 17%). Only 16 rows on `potion-base-32M` documents gained, about 7% |
+| Hash table for [`Bpe.rank`](../bpe.blood#L93), byte-to-id table, single-symbol fast path in [`bpe_piece`](../bpe.blood#L144) | No benchmarked model uses BPE (`potion-code-16M-v2` is WordPiece), so there is nothing to measure a gain with. If it is reopened, start with the fast path, the smallest of the three |
+| Reusing buffers in `viterbi` and `Charsmap.apply` | Plausible, but not profiled |
 | Stopping Unigram and BPE at `max_length` | Only helps texts that reach the limit |
 | Flat `SparseRows` output | A new public API without a known user |
 | One-division BM25 formula | Changes rounding by about 1 ulp for an unmeasured gain |
