@@ -1,0 +1,91 @@
+namespace m2v_bd
+
+priv fn mix(h: u64, x: u64) -> u64 { (h ^ x).wrapping_mul(0x100000001b3) }
+
+priv enum Out { Dense(Vec<f32>), Sparse(SparseRow) }
+
+priv fn enc(m: Encoder, text: str) -> Out {
+    match m {
+        .Dense(d) => .Dense(d.encode(text)),
+        .Query(s) => .Sparse(s.encode_query(text)),
+        .Document(s) => .Sparse(s.encode_document(text)),
+    }
+}
+
+priv fn pass(m: Encoder, texts: [str], single: bool) -> Vec<Out> needs { std.tasks.Tasks } {
+    if !single { return std.tasks.par_map_dynamic(texts, 8) { text => enc(m, text) } }
+    let out: Vec<Out> = Vec.with_capacity(texts.len())
+    for i in 0..texts.len() { out.push(enc(m, texts[i])) }
+    out
+}
+
+priv fn flat(m: Encoder, texts: [str]) -> Vec<f32> needs { std.tasks.Tasks } {
+    match m { .Dense(d) => d.encode_batch(texts), _ => [] }
+}
+
+priv fn checksum(rows: Vec<Out>) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for i in 0..rows.len() {
+        match rows[i] {
+            .Dense(r) => {
+                h = mix(h, r.len())
+                for x in r { h = mix(h, std.f32.to_bits(x).to_u64()) }
+            },
+            .Sparse(r) => {
+                h = mix(h, r.indices.len())
+                for k in 0..r.indices.len() {
+                    h = mix(h, r.indices[k])
+                    h = mix(h, std.f32.to_bits(r.values[k]).to_u64())
+                }
+            },
+        }
+    }
+    h
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try {
+            let a = std.os.args()
+            let texts = std.sys.Fs.read_text(a[1])?.lines()
+            let single = a[3] == "single"
+            let reps = std.num.parse_u64(a[4])?
+            let t = std.time.Timer.start()
+            let files = resolve_model_files(a[0])?
+            let m = Encoder.from_bytes(std.sys.Fs.read(files.tokenizer)?, std.sys.Fs.read(files.model)?, std.sys.Fs.read(files.config)?, a[2] == "query")?
+            let load = t.elapsed_ns()
+            std.sys.Stdio.write_out("LOAD $load\n")?
+            if a[3] == "flat" {
+                let warm = flat(m, texts)
+                let dim = warm.len() / texts.len()
+                let h: u64 = 0xcbf29ce484222325
+                for i in 0..warm.len() {
+                    if i % dim == 0 { h = mix(h, dim) }
+                    h = mix(h, std.f32.to_bits(warm[i]).to_u64())
+                }
+                std.sys.Stdio.write_out("CHECKSUM $h\n")?
+                for _ in 0..reps {
+                    let t = std.time.Timer.start()
+                    let out = flat(m, texts)
+                    let ns = t.elapsed_ns()
+                    std.sys.Stdio.write_out("SAMPLE $ns ${out.len()}\n")?
+                }
+                return 0
+            }
+            let sum = checksum(pass(m, texts, single))
+            std.sys.Stdio.write_out("CHECKSUM $sum\n")?
+            for _ in 0..reps {
+                let t = std.time.Timer.start()
+                let out = pass(m, texts, single)
+                let ns = t.elapsed_ns()
+                std.sys.Stdio.write_out("SAMPLE $ns ${out.len()}\n")?
+            }
+            0
+        } catch {
+            _ => {
+                std.sys.Stdio.eprintln("harness failed")
+                1
+            },
+        }
+    }
+}
