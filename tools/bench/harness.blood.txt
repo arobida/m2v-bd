@@ -13,7 +13,7 @@ priv fn enc(m: Encoder, text: str) -> Out {
 }
 
 priv fn pass(m: Encoder, texts: [str], single: bool) -> Vec<Out> needs { std.tasks.Tasks } {
-    if !single { return std.tasks.par_map_dynamic(texts, 8) { text => enc(m, text) } }
+    if !single { return std.tasks.par_map_dynamic(texts, 64) { text => enc(m, text) } }
     let out: Vec<Out> = Vec.with_capacity(texts.len())
     for i in 0..texts.len() { out.push(enc(m, texts[i])) }
     out

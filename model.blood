@@ -9,12 +9,8 @@ const INT_CHUNK: u64 = 16777215
 @derive(Copy)
 priv enum RowType { F32, F16, I8 }
 
-/// A dense Model2Vec model. Built only by `from_bytes`, which checks that no
-/// token id can reach outside `embeddings`.
-pub struct StaticModel {
+priv struct DenseCore {
     priv tokenizer: Tokenizer,
-    /// The whole `model.safetensors`; rows are decoded as they are used, so there is no second copy.
-    priv file: Vec<u8>,
     /// Where the embeddings start in `file`.
     priv begin: u64,
     priv dtype: RowType,
@@ -23,6 +19,14 @@ pub struct StaticModel {
     priv mapping: Option<Vec<u64>>,
     priv max_length: Option<u64>,
     priv normalize: bool,
+}
+
+/// A dense Model2Vec model. Built only by `from_bytes`, which checks that no
+/// token id can reach outside `embeddings`.
+pub struct StaticModel {
+    priv core: DenseCore,
+    /// The whole `model.safetensors`; rows are decoded as they are used, so there is no second copy.
+    priv file: Vec<u8>,
 }
 
 @derive(Copy)
@@ -66,7 +70,7 @@ priv fn model_config(config: [u8]) -> ModelConfig fails { ModelError, std.json.B
     ModelConfig { normalize, max_length }
 }
 
-priv fn model_load(move tokenizer: Tokenizer, file: SafeTensors, move model: Vec<u8>, config: ModelConfig) -> StaticModel fails { ModelError, SafetensorsError } {
+priv fn model_load_core(move tokenizer: Tokenizer, file: SafeTensors, model: [u8], config: ModelConfig) -> DenseCore fails { ModelError, SafetensorsError } {
     let found = file.find("embeddings")
     if found is .None { found = file.find("0") }
     if found is .None { found = file.find("embedding.weight") }
@@ -107,11 +111,10 @@ priv fn model_load(move tokenizer: Tokenizer, file: SafeTensors, move model: Vec
         fail model_error("embeddings has $rows rows and token_mapping $mapped entries, but the tokenizer has $tokens tokens")
     }
 
-    StaticModel {
+    DenseCore {
         tokenizer,
         begin: tensor.begin,
         dtype,
-        file: model,
         dim,
         weights,
         mapping,
@@ -120,11 +123,43 @@ priv fn model_load(move tokenizer: Tokenizer, file: SafeTensors, move model: Vec
     }
 }
 
+priv fn model_load(move tokenizer: Tokenizer, file: SafeTensors, move model: Vec<u8>, config: ModelConfig) -> StaticModel fails { ModelError, SafetensorsError } {
+    let core = model_load_core(move tokenizer, file, model, config)?
+    StaticModel { core, file: model }
+}
+
 /// A loaded model, and for a sparse one whether it encodes queries or documents.
 pub enum Encoder {
     Dense(StaticModel),
     Query(SparseModel),
     Document(SparseModel),
+}
+
+/// A loaded model backed by an external weight buffer (e.g. a memory-mapped file).
+priv enum MappedEncoder {
+    Dense(DenseCore),
+    Query(SparseModel),
+    Document(SparseModel),
+}
+
+priv fn load_mapped_encoder(tokenizer: [u8], model: [u8], config: [u8], query: bool) -> MappedEncoder fails { ModelError } {
+    try {
+        let cfg = model_config(config)?
+        let tok = Tokenizer.from_json(tokenizer)?
+        let file = SafeTensors.parse(model)?
+        if file.find("embeddings.indptr") is .Some(_) {
+            let sparse = sparse_load(move tok, file, model, config, cfg.max_length)?
+            if query { .Query(sparse) } else { .Document(sparse) }
+        } else {
+            if query { fail model_error("--query needs a sparse model") }
+            .Dense(model_load_core(move tok, file, model, cfg)?)
+        }
+    } catch {
+        BadTokenizer { message } => fail model_error(message),
+        SafetensorsError { message } => fail model_error("invalid model.safetensors: $message"),
+        std.json.Bad { .. } => fail model_error("failed to parse config.json"),
+        e => fail e,
+    }
 }
 
 /// Loads a model from the bytes of `tokenizer.json`, `model.safetensors` and `config.json`.
@@ -151,16 +186,16 @@ pub fn Encoder.from_bytes(tokenizer: [u8], move model: Vec<u8>, config: [u8], qu
 
 /// Where the row `tok` uses starts in `file`, with elements of `size` bytes.
 @inline(always)
-priv fn row_at(m: StaticModel, tok: u64, size: u64) -> u64 {
-    let row = if m.mapping is .Some(map) && tok < map.len() { map[tok] } else { tok }
-    m.begin + row * m.dim * size
+priv fn row_at(core: DenseCore, tok: u64, size: u64) -> u64 {
+    let row = if core.mapping is .Some(map) && tok < map.len() { map[tok] } else { tok }
+    core.begin + row * core.dim * size
 }
 
 /// The bytes of the row `tok` uses.
-priv fn model_row(m: StaticModel, tok: u64) -> [u8] from { m } {
-    let size: u64 = match m.dtype { .F32 => 4, .F16 => 2, .I8 => 1 }
-    let at = row_at(m, tok, size)
-    m.file[at..at + m.dim * size]
+priv fn core_row(core: DenseCore, file: [u8], tok: u64) -> [u8] from { file } {
+    let size: u64 = match core.dtype { .F32 => 4, .F16 => 2, .I8 => 1 }
+    let at = row_at(core, tok, size)
+    file[at..at + core.dim * size]
 }
 
 /// Columns summed per pass over the tokens: as many as fit in registers.
@@ -178,26 +213,26 @@ priv fn row_value(dtype: RowType, row: [u8], j: u64) -> f32 {
 
 /// Adds the weighted rows of `ids` to `sum`, a pass over the tokens for every
 /// `COLUMNS` elements. Each element adds up in token order, to round as Rust does.
-priv fn add_rows(mut sum: [f32], m: StaticModel, ids: [u32]) {
-    let whole = if m.dtype is .I8 { 0 } else { sum.len() - sum.len() % COLUMNS }
-    let half = m.dtype is .F16
+priv fn add_rows(mut sum: [f32], core: DenseCore, file: [u8], ids: [u32]) {
+    let whole = if core.dtype is .I8 { 0 } else { sum.len() - sum.len() % COLUMNS }
+    let half = core.dtype is .F16
     for block in 0..whole / COLUMNS {
         let from = block * COLUMNS
         let acc: [simd<f32, 8>; 8] = [std.simd.f32x8.splat(0.0); 8]
         for id in ids {
             let tok = id.to_u64()
-            let by = std.simd.f32x8.splat(model_weight(m, tok))
+            let by = std.simd.f32x8.splat(core_weight(core, tok))
             // Slices of constant length need no bounds check per load.
             if half {
-                let at = row_at(m, tok, 2) + from * 2
-                let row = m.file[at..at + COLUMNS * 2]
+                let at = row_at(core, tok, 2) + from * 2
+                let row = file[at..at + COLUMNS * 2]
                 for k in 0..8 {
                     let x = std.simd.f16x8.to_f32(std.simd.f16x8.load(row, k * 16))
                     acc[k] = std.simd.f32x8.add(acc[k], std.simd.f32x8.mul(x, by))
                 }
             } else {
-                let at = row_at(m, tok, 4) + from * 4
-                let row = m.file[at..at + COLUMNS * 4]
+                let at = row_at(core, tok, 4) + from * 4
+                let row = file[at..at + COLUMNS * 4]
                 for k in 0..8 {
                     let x = std.simd.f32x8.load(row, k * 32)
                     acc[k] = std.simd.f32x8.add(acc[k], std.simd.f32x8.mul(x, by))
@@ -209,14 +244,14 @@ priv fn add_rows(mut sum: [f32], m: StaticModel, ids: [u32]) {
     if whole == sum.len() { return }
     for id in ids {
         let tok = id.to_u64()
-        let row = model_row(m, tok)
-        let by = model_weight(m, tok)
-        for j in whole..sum.len() { sum[j] += row_value(m.dtype, row, j) * by }
+        let row = core_row(core, file, tok)
+        let by = core_weight(core, tok)
+        for j in whole..sum.len() { sum[j] += row_value(core.dtype, row, j) * by }
     }
 }
 
 /// As `add_rows` for unweighted I8 rows, in integers. At most `INT_CHUNK` ids.
-priv fn add_int(mut sum: [f32], m: StaticModel, ids: [u32]) {
+priv fn add_int(mut sum: [f32], core: DenseCore, file: [u8], ids: [u32]) {
     let whole = sum.len() - sum.len() % COLUMNS
     for block in 0..whole / COLUMNS {
         let from = block * COLUMNS
@@ -227,8 +262,8 @@ priv fn add_int(mut sum: [f32], m: StaticModel, ids: [u32]) {
             let end = std.num.min(done + 256, ids.len())
             let low: [simd<i16, 16>; 4] = [std.simd.i16x16.splat(0); 4]
             for id in ids[done..end] {
-                let at = row_at(m, id.to_u64(), 1) + from
-                let row = m.file[at..at + COLUMNS]
+                let at = row_at(core, id.to_u64(), 1) + from
+                let row = file[at..at + COLUMNS]
                 for k in 0..4 {
                     let x = std.simd.i16x16.widen_i8(std.simd.i8x16.load(row, k * 16))
                     low[k] = std.simd.i16x16.wrapping_add(low[k], x)
@@ -251,13 +286,13 @@ priv fn add_int(mut sum: [f32], m: StaticModel, ids: [u32]) {
     }
     for j in whole..sum.len() {
         let acc: i32 = 0
-        for id in ids { acc += model_row(m, id.to_u64())[j].to_i8().to_i32() }
+        for id in ids { acc += core_row(core, file, id.to_u64())[j].to_i8().to_i32() }
         sum[j] += acc.to_f32()
     }
 }
 
-priv fn model_weight(m: StaticModel, tok: u64) -> f32 {
-    if m.weights is .Some(w) && tok < w.len() { return w[tok] }
+priv fn core_weight(core: DenseCore, tok: u64) -> f32 {
+    if core.weights is .Some(w) && tok < w.len() { return w[tok] }
     1.0
 }
 
@@ -272,21 +307,21 @@ priv fn divide(mut xs: [f32], by: f32) {
 }
 
 /// Adds to the zeros of `sum` the mean of the rows of `ids`, L2-normalized if the model says so.
-priv fn model_pool(m: StaticModel, ids: [u32], mut sum: [f32]) {
-    let dim = m.dim
-    if m.dtype is .I8 && m.weights is .None {
+priv fn core_pool(core: DenseCore, file: [u8], ids: [u32], mut sum: [f32]) {
+    let dim = core.dim
+    if core.dtype is .I8 && core.weights is .None {
         let done: u64 = 0
         while done < ids.len() {
             let end = std.num.min(done + INT_CHUNK, ids.len())
-            add_int(mut sum, m, ids[done..end])
+            add_int(mut sum, core, file, ids[done..end])
             done = end
         }
     } else {
-        add_rows(mut sum, m, ids)
+        add_rows(mut sum, core, file, ids)
     }
 
     divide(mut sum, std.num.max(ids.len(), 1).to_f32())
-    if m.normalize {
+    if core.normalize {
         // Sum the squares in 16 lanes, then the tail, to round as Rust does.
         let low = std.simd.f32x8.splat(0.0)
         let high = low
@@ -306,11 +341,26 @@ priv fn model_pool(m: StaticModel, ids: [u32], mut sum: [f32]) {
     }
 }
 
+/// Embedding dimension of `core`.
+priv fn core_dim(core: DenseCore) -> u64 { core.dim }
+
+/// Embeds `text` into `row`, reusing `ids` and `row` across calls.
+priv fn core_encode_into(core: DenseCore, file: [u8], text: str, mut ids: Vec<u32>, mut row: [f32]) {
+    tokenize_into(core.tokenizer, text, core.max_length, mut ids)
+    for x in mut row { x = 0.0 }
+    core_pool(core, file, ids, mut row)
+}
+
 /// Embeds one text with the model's `max_length` and `normalize` settings.
 pub fn StaticModel.encode(m: StaticModel, text: str) -> Vec<f32> {
-    let ids = m.tokenizer.tokenize(text, m.max_length)
-    let row: Vec<f32> = Vec.filled(m.dim, 0.0)
-    model_pool(m, ids, mut row)
+    let row: Vec<f32> = Vec.filled(m.core.dim, 0.0)
+    let buf: [u32; 64] = [0; 64]
+    if tokenize_word_piece_stack(m.core.tokenizer, text, m.core.max_length, mut buf) is .Some(n) {
+        core_pool(m.core, m.file, buf[0..n], mut row)
+        return row
+    }
+    let ids = m.core.tokenizer.tokenize(text, m.core.max_length)
+    core_pool(m.core, m.file, ids, mut row)
     row
 }
 
@@ -319,13 +369,13 @@ const BATCH_ROWS: u64 = 32
 
 /// As `encode` for many texts, on all threads: their vectors one after another.
 pub fn StaticModel.encode_batch(m: StaticModel, texts: [str]) -> Vec<f32> needs { std.tasks.Tasks } {
-    let out: Vec<f32> = Vec.filled(texts.len() * m.dim, 0.0)
+    let out: Vec<f32> = Vec.filled(texts.len() * m.core.dim, 0.0)
     if out.is_empty() { return out }
-    std.tasks.par_for_chunks_mut(mut out, BATCH_ROWS * m.dim) { chunk, rows =>
+    std.tasks.par_for_chunks_mut(mut out, BATCH_ROWS * m.core.dim) { chunk, rows =>
         let ids: Vec<u32> = []
-        for r in 0..rows.len() / m.dim {
-            tokenize_into(m.tokenizer, texts[chunk * BATCH_ROWS + r], m.max_length, mut ids)
-            model_pool(m, ids, mut rows[r * m.dim..(r + 1) * m.dim])
+        for r in 0..rows.len() / m.core.dim {
+            tokenize_into(m.core.tokenizer, texts[chunk * BATCH_ROWS + r], m.core.max_length, mut ids)
+            core_pool(m.core, m.file, ids, mut rows[r * m.core.dim..(r + 1) * m.core.dim])
         }
     }
     out

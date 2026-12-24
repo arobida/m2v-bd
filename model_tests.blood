@@ -167,24 +167,24 @@ test "bad files fail" {
     }
 }
 
-/// `model_pool` one element at a time, in token order.
+/// `core_pool` one element at a time, in token order.
 priv fn md_pool(m: StaticModel, ids: [u32]) -> Vec<f32> {
-    let dim = m.dim
+    let dim = m.core.dim
     let sum: Vec<f32> = Vec.filled(dim, 0.0)
     for id in ids {
-        let row = model_row(m, id.to_u64())
+        let row = core_row(m.core, m.file, id.to_u64())
         for j in 0..dim {
-            let x = match m.dtype {
+            let x = match m.core.dtype {
                 .F32 => std.f32.from_bits(std.bytes.load_u32_le(row, j * 4)),
                 .F16 => std.f16.from_bits(std.bytes.load_u16_le(row, j * 2)).to_f32(),
                 .I8 => row[j].to_i8().to_f32(),
             }
-            sum[j] += x * model_weight(m, id.to_u64())
+            sum[j] += x * core_weight(m.core, id.to_u64())
         }
     }
     let denom = std.num.max(ids.len(), 1).to_f32()
     for j in 0..dim { sum[j] /= denom }
-    if m.normalize {
+    if m.core.normalize {
         let lanes: [f32; 16] = [0.0; 16]
         let whole = dim - dim % 16
         for j in 0..whole { lanes[j % 16] += sum[j] * sum[j] }
@@ -238,7 +238,7 @@ test "pooling matches a scalar reference bit for bit" {
                             ids.push(if one == 0 { ((i * 7 + i / 5) % 4).to_u32() } else { one.to_u32() })
                         }
                         let got: Vec<f32> = Vec.filled(dim, 0.0)
-                        model_pool(m, ids, mut got)
+                        core_pool(m.core, m.file, ids, mut got)
                         let want = md_pool(m, ids)
                         for j in 0..dim { assert got[j].to_bits() == want[j].to_bits() }
                     }
@@ -257,6 +257,23 @@ test "a batch is the vectors of its texts in a row" {
             let want: Vec<f32> = []
             for text in texts { for x in m.encode(text) { want.push(x) } }
             assert m.encode_batch(texts) == want
+        }
+    }
+}
+
+test "StaticModel.encode matches encode_batch across fast, spill, non-ASCII, and added-token paths" {
+    let m = md_load([md_emb()], "{}")?
+    let long = ""
+    for _ in 0..70 { long.push("a ") }
+    let cases = ["a", "a b c", "a zzz b", "café", long, ""]
+    provide { std.tasks.PoolTasks } {
+        let batched = m.encode_batch(cases)
+        let dim = m.core.dim
+        for i in 0..cases.len() {
+            let single = m.encode(cases[i])
+            for j in 0..dim {
+                assert single[j].to_bits() == batched[i * dim + j].to_bits()
+            }
         }
     }
 }

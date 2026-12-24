@@ -15,10 +15,29 @@ test "refuses bad usage" {
 }
 
 priv fn all_batches(m: Encoder, texts: [str], single: bool, json: bool) -> str needs { std.tasks.Tasks } fails { std.Malformed } {
+    let source = ""
+    let spans: Vec<(u64, u64)> = Vec.with_capacity(texts.len())
+    for t in texts {
+        let start = source.len()
+        source.push(t)
+        spans.push((start, source.len()))
+    }
+    let views: Vec<view str> = Vec.with_capacity(spans.len())
+    for s in spans {
+        let v: view str = source[s.0..s.1]
+        views.push(v)
+    }
     let out: str = ""
     let at: u64 = 0
-    while at == 0 || at < texts.len() {
-        out.push(std.text.from_utf8(std.bytes.Bytes.into_vec(batch_text(m, texts, at, single, json)))?)
+    while at == 0 || at < views.len() {
+        let chunks = match m {
+            .Dense(d) => batch_chunks(.Dense(d.core.clone()), d.file, views, at, single, json),
+            .Query(s) => batch_chunks(.Query(s.clone()), [], views, at, single, json),
+            .Document(s) => batch_chunks(.Document(s.clone()), [], views, at, single, json),
+        }
+        for chunk in chunks {
+            out.push(chunk.to_str()?)
+        }
         at += BATCH
     }
     out
@@ -39,12 +58,30 @@ test "batches join into the JSON std.json writes" {
     let m = Encoder.Dense(dense.clone())
     let words: [str; 3] = ["a", "b", "c"]
     provide { std.tasks.PoolTasks } {
-        for n in [0u64, 1, BATCH - 1, BATCH, BATCH + 1, 2 * BATCH + 5] {
+        for n in [0u64, 1, CHUNK - 1, CHUNK, CHUNK + 1, BATCH - 1, BATCH, BATCH + 1, 2 * BATCH + 5] {
             let texts: Vec<str> = Vec.from_fn(n) { i => words[i % 3].clone() }
             let rows = [dense.encode(text) for text in texts]
             assert all_batches(m, texts, false, true)? == std.json.encode(rows)
         }
         assert all_batches(m, ["a"], true, true)? == "[3.0,4.0]"
+    }
+}
+
+test "lines_views and batch_chunks handle CRLF, empty lines, and >23B lines" {
+    let dense = md_load([md_emb()], r#"{"normalize":false}"#)?
+    let source = "a\r\n\nb c a b c a b c a b c a b c a b c\r\n"
+    let views = std.text.lines_views(source)
+    let expected = [dense.encode(line) for line in source.lines()]
+    provide { std.tasks.PoolTasks } {
+        let out = ""
+        let at: u64 = 0
+        while at == 0 || at < views.len() {
+            for chunk in batch_chunks(.Dense(dense.core.clone()), dense.file, views, at, false, true) {
+                out.push(chunk.to_str()?)
+            }
+            at += BATCH
+        }
+        assert out == std.json.encode(expected)
     }
 }
 

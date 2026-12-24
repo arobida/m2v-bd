@@ -286,6 +286,128 @@ fn word_piece_fast(t: Tokenizer, w: WordPiece, tables: PieceTables, span: str, l
     }
 }
 
+/// Like `split_piece`, writing into a fixed stack slice; returns `false` if `out` fills up.
+@inline(always)
+priv fn split_piece_stack(t: Tokenizer, tables: PieceTables, word_lo: u64, word_hi: u64, word_len: u64, mut out: [u32], mut len: u64) -> bool {
+    let mark = len
+    let first = true
+    let (lo, hi, n) = (word_lo, word_hi, word_len)
+    while n > 0 {
+        let plen = n
+        let found: Option<u32> = .None
+        while plen > 0 {
+            let a = low_bytes(lo, plen)
+            let b = if plen > 8 { low_bytes(hi, plen - 8) } else { 0 }
+            found = if first { tables.first.get(a, b, plen) } else { tables.cont.get(a, b, plen) }
+            if found is .Some(_) { break }
+            plen -= 1
+        }
+        let .Some(id) = found else {
+            len = mark
+            if len >= out.len() { return false }
+            out[len] = t.unk_id
+            len += 1
+            return true
+        }
+        if len >= out.len() { return false }
+        out[len] = id
+        len += 1
+        first = false
+        n -= plen
+        if n == 0 { break }
+        if plen >= 8 {
+            lo = hi >> (8 * (plen - 8))
+            hi = 0
+        } else {
+            lo = (lo >> (8 * plen)) | (hi << (64 - 8 * plen))
+            hi >>= 8 * plen
+        }
+    }
+    true
+}
+
+/// Allocation-free WordPiece ASCII fast path into a caller-supplied stack buffer.
+/// Returns `.None` if the text needs the general tokenizer path or exceeds `out.len()`.
+priv fn tokenize_word_piece_stack(t: Tokenizer, text: str, max_length: Option<u64>, mut out: [u32]) -> Option<u64> {
+    if !t.added_normalized.entries.is_empty() { return .None }
+    let .WordPiece(w) = t.model else { return .None }
+    let .Some(tables) = w.tables else { return .None }
+    if w.max_word_chars == 0 { return .None }
+
+    let end = text.len()
+    if max_length is .Some(max)
+        && (t.median_token_length == 0 || (!text.is_empty() && max <= (text.len() - 1) / t.median_token_length))
+    {
+        end = prefix_bytes(text, max * t.median_token_length)
+    }
+    let span: view str = text[0..end]
+    let b: [u8] = span
+    if !t.added_raw.entries.is_empty() {
+        let lead = t.added_raw.entries[0].key.byte(0)
+        if lead != t.added_raw.entries[t.added_raw.entries.len() - 1].key.byte(0) { return .None }
+        if std.bytes.find_byte(b, 0, b.len(), lead) < b.len() { return .None }
+    }
+
+    let limit = max_length ?? std.u64.MAX
+    let longest = std.num.min(MAX_PIECE, std.num.min(w.max_word_chars, w.fixed_length ?? MAX_PIECE))
+    let lowercase = w.bert.lowercase
+    let len: u64 = 0
+    let i: u64 = 0
+    while i < b.len() && len < limit {
+        let c = b[i]
+        if c == ' ' {
+            i += 1
+            continue
+        }
+        let raw = load_word(b, i)
+        let (n, lowered) = scan_alnum(raw)
+        if n == 0 {
+            if is_ascii_space(c) {
+                i += 1
+                continue
+            }
+            if ends_word(c) {
+                if len >= out.len() { return .None }
+                out[len] = tables.first.get(c.to_u64(), 0, 1) ?? t.unk_id
+                len += 1
+                i += 1
+                continue
+            }
+            return .None
+        }
+        let lo = low_bytes(if lowercase { lowered } else { raw }, n)
+        let hi: u64 = 0
+        if n == 8 {
+            let raw2 = load_word(b, i + 8)
+            let (m, lowered2) = scan_alnum(raw2)
+            hi = low_bytes(if lowercase { lowered2 } else { raw2 }, m)
+            n += m
+        }
+        let word_end = i + n
+        if n <= longest && (word_end == b.len() || ends_word(b[word_end])) {
+            if tables.first.get(lo, hi, n) is .Some(id) {
+                if len >= out.len() { return .None }
+                out[len] = id
+                len += 1
+            } else {
+                if !split_piece_stack(t, tables, lo, hi, n, mut out, mut len) { return .None }
+            }
+            i = word_end
+            continue
+        }
+        return .None
+    }
+    if max_length is .Some(max) { len = std.num.min(len, max) }
+    let kept: u64 = 0
+    for k in 0..len {
+        if out[k] != t.unk_id {
+            out[kept] = out[k]
+            kept += 1
+        }
+    }
+    .Some(kept)
+}
+
 // --- BertPreTokenizer and WordPiece ------------------------------------------
 
 /// Greedy longest-match-first; a word that cannot be fully split is a single unk.

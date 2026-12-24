@@ -64,87 +64,127 @@ pub fn parse_args(args: [str]) -> Command fails { BadUsage } {
     .Encode { input: words[0].clone(), model: words[1].clone(), output, single: verb == "encode-single", query }
 }
 
-/// One vector as Rust's `{:#?}` prints it, `pad` spaces deep.
-priv fn push_debug(mut out: str, row: Vec<f32>, pad: str) {
-    out.push("$pad[\n")
-    for x in row {
-        out.push("$pad    ")
-        std.text.push_f32_shortest(mut out, x)
-        out.push(",\n")
-    }
-    out.push("$pad]")
-}
-
 /// Texts a thread takes at a time.
-const CHUNK: u64 = 8
+const CHUNK: u64 = 32
 
 /// Texts whose output is held in memory at once.
-const BATCH: u64 = 1024
+const BATCH: u64 = 4096
 
-priv fn json_row(row: Vec<f32>) -> std.bytes.Bytes {
-    let out = std.bytes.Bytes.new()
-    out.push_byte('[')
-    // No f32 takes more than 24 bytes.
-    let text: [u8; 24] = [0; 24]
+priv fn push_json_row(mut out: std.bytes.Bytes, row: [f32]) {
+    let buf: [u8; 2048] = [0; 2048]
+    buf[0] = '['
+    let n: u64 = 1
     for i in 0..row.len() {
-        if i > 0 { out.push_byte(',') }
-        let n: u64 = 0
-        std.json.put_f32(mut text, mut n, row[i])
-        out.push_bytes(text[0..n])
+        // An f32 in JSON is at most 24 bytes plus 1 byte for ','.
+        if n + 32 > 2048 {
+            out.push_bytes(buf[0..n])
+            n = 0
+        }
+        if i > 0 {
+            buf[n] = ','
+            n += 1
+        }
+        std.json.put_f32(mut buf, mut n, row[i])
     }
-    out.push_byte(']')
+    buf[n] = ']'
+    n += 1
+    out.push_bytes(buf[0..n])
+}
+
+priv fn json_row(row: [f32]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(row.len() * 14 + 2)
+    push_json_row(mut out, row)
     out
 }
 
-priv fn debug_row(row: Vec<f32>, pad: str) -> std.bytes.Bytes {
-    let text: str = ""
-    push_debug(mut text, row, pad)
-    let out = std.bytes.Bytes.new()
-    out.push_str(text)
-    out
+/// Appends one vector as Rust's `{:#?}` prints it, `pad` spaces deep.
+priv fn push_debug_row(mut out: std.bytes.Bytes, row: [f32], pad: str) {
+    out.push_str("$pad[\n")
+    for x in row {
+        out.push_str("$pad    ")
+        let num: str = ""
+        std.text.push_f32_shortest(mut num, x)
+        out.push_str(num)
+        out.push_str(",\n")
+    }
+    out.push_str("$pad]")
 }
 
-priv fn sparse_row(row: SparseRow) -> std.bytes.Bytes {
-    let out = std.bytes.Bytes.new()
+priv fn push_sparse_row(mut out: std.bytes.Bytes, row: SparseRow) {
     out.push_str("{\"indices\":[")
     for i in 0..row.indices.len() {
         if i > 0 { out.push_byte(',') }
-        out.push_str("${row.indices[i]}")
+        out.push_u64(row.indices[i])
     }
     out.push_str("],\"values\":")
-    out.push_bytes(json_row(row.values))
+    push_json_row(mut out, row.values)
     out.push_byte('}')
-    out
 }
 
-/// The output for the `BATCH` texts from `at`; all batches in order make the whole output, which
-/// is JSON or, for dense vectors, what Rust's `{:#?}` prints.
-pub fn batch_text(m: Encoder, texts: [str], at: u64, single: bool, json: bool) -> std.bytes.Bytes needs { std.tasks.Tasks } {
-    let end = std.num.min(at + BATCH, texts.len())
-    let pad: str = if single { "" } else { "    " }
-    let rows = std.tasks.par_map_dynamic(texts[at..end], CHUNK) { text =>
-        match m {
-            .Dense(d) => if json { json_row(d.encode(text)) } else { debug_row(d.encode(text), pad) },
-            .Query(s) => sparse_row(s.encode_query(text)),
-            .Document(s) => sparse_row(s.encode_document(text)),
-        }
-    }
-    let out = std.bytes.Bytes.new()
-    if !single && at == 0 { out.push_str(if json || texts.is_empty() { "[" } else { "[\n" }) }
-    for r in 0..rows.len() {
-        if json && at + r > 0 { out.push_byte(',') }
-        out.push_bytes(rows[r])
-        if !json && !single { out.push_str(",\n") }
-    }
-    if end == texts.len() {
-        if !single { out.push_byte(']') }
+/// The output chunks for the `BATCH` texts from `at`; all chunks in order make the whole
+/// output, which is JSON or, for dense vectors, what Rust's `{:#?}` prints.
+priv fn batch_chunks(m: MappedEncoder, weights: [u8], texts: [view str], at: u64, single: bool, json: bool) -> Vec<std.bytes.Bytes> needs { std.tasks.Tasks } {
+    if texts.is_empty() {
+        let out = std.bytes.Bytes.new()
+        if !single { out.push_str("[]") }
         if !json { out.push_byte('\n') }
+        return [out]
     }
-    out
+    let end = std.num.min(at + BATCH, texts.len())
+    let count = end - at
+    let num_chunks = (count - 1) / CHUNK + 1
+    let ranges: Vec<(u64, u64)> = Vec.with_capacity(num_chunks)
+    for c in 0..num_chunks {
+        let lo = at + c * CHUNK
+        let hi = std.num.min(lo + CHUNK, end)
+        ranges.push((lo, hi))
+    }
+    let pad: str = if single { "" } else { "    " }
+    std.tasks.par_map_dynamic(ranges, 1) { range =>
+        let (lo, hi) = range
+        let n = hi - lo
+        let est: u64 = match m {
+            .Dense(d) => if json { n * (core_dim(d) * 14 + 3) + 4 } else { n * (core_dim(d) * 20 + 16) + 4 },
+            _ => n * 256 + 4,
+        }
+        let out = std.bytes.Bytes.with_capacity(est)
+        if !single && lo == 0 { out.push_str(if json { "[" } else { "[\n" }) }
+        match m {
+            .Dense(d) => {
+                let ids: Vec<u32> = []
+                let row: Vec<f32> = Vec.filled(core_dim(d), 0.0)
+                for i in lo..hi {
+                    if json && i > 0 { out.push_byte(',') }
+                    core_encode_into(d, weights, texts[i], mut ids, mut row)
+                    if json { push_json_row(mut out, row) } else { push_debug_row(mut out, row, pad) }
+                    if !json && !single { out.push_str(",\n") }
+                }
+            },
+            .Query(s) => {
+                for i in lo..hi {
+                    if json && i > 0 { out.push_byte(',') }
+                    push_sparse_row(mut out, s.encode_query(texts[i]))
+                    if !json && !single { out.push_str(",\n") }
+                }
+            },
+            .Document(s) => {
+                for i in lo..hi {
+                    if json && i > 0 { out.push_byte(',') }
+                    push_sparse_row(mut out, s.encode_document(texts[i]))
+                    if !json && !single { out.push_str(",\n") }
+                }
+            },
+        }
+        if hi == texts.len() {
+            if !single { out.push_byte(']') }
+            if !json { out.push_byte('\n') }
+        }
+        out
+    }
 }
 
 /// Replaces `path` only once every batch is written.
-priv fn write_json(path: str, m: Encoder, texts: [str], single: bool) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn write_json(path: str, m: MappedEncoder, weights: [u8], texts: [view str], single: bool) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     // As `Fs.write`: a new file is private, a replaced one keeps its permissions.
     let mode: u32 = 0o600
     if std.sys.Fs.exists(path)? {
@@ -155,7 +195,9 @@ priv fn write_json(path: str, m: Encoder, texts: [str], single: bool) needs { st
     try {
         let at: u64 = 0
         while at == 0 || at < texts.len() {
-            std.sys.AtomicFile.write_all(file, batch_text(m, texts, at, single, true))?
+            for chunk in batch_chunks(m, weights, texts, at, single, true) {
+                std.sys.AtomicFile.write_all(file, chunk)?
+            }
             at += BATCH
         }
     } catch {
@@ -167,26 +209,44 @@ priv fn write_json(path: str, m: Encoder, texts: [str], single: bool) needs { st
     std.sys.AtomicFile.commit_durable(move file, .Stable)?
 }
 
+priv fn close_map(move m: std.ReadMap) {
+    if (try std.ReadMap.close(move m)).is_err() {}
+}
+
+priv fn load_from_files(files: ModelFiles, weights: [u8], query: bool) -> MappedEncoder needs { std.sys.Fs } fails { ModelError, std.sys.IoError } {
+    let tok_map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(files.tokenizer))?
+    defer close_map(move tok_map)
+    let config = std.sys.Fs.read(files.config)?
+    load_mapped_encoder(tok_map.view_of(), weights, config, query)?
+}
+
 priv fn run_encode(input: str, model: str, output: Option<str>, single: bool, query: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { ModelError, std.sys.IoError, std.Malformed } {
-    let texts: Vec<str> = if !single && present(input) { std.sys.Fs.read_text(input)?.lines() } else { [input.clone()] }
+    let from_file = !single && present(input)
+    let source = if from_file { std.sys.Fs.read_text(input)? } else { input.clone() }
+    let lines: Vec<view str> = if from_file {
+        std.text.lines_views(source)
+    } else {
+        let one: view str = source[0..source.len()]
+        [one]
+    }
     let files = resolve_model_files(model)?
-    let m = Encoder.from_bytes(
-        std.sys.Fs.read(files.tokenizer)?,
-        std.sys.Fs.read(files.model)?,
-        std.sys.Fs.read(files.config)?,
-        query,
-    )?
+    let model_map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(files.model))?
+    defer close_map(move model_map)
+    let weights = model_map.view_of()
+    let m = load_from_files(files, weights, query)?
     if output is .Some(path) {
-        write_json(path, m, texts, single)?
+        write_json(path, m, weights, lines, single)?
     } else {
         let out = std.io.StdoutWriter.new()
         let json = !(m is .Dense(_))
         let at: u64 = 0
-        while at == 0 || at < texts.len() {
-            std.io.StdoutWriter.write_bytes(mut out, batch_text(m, texts, at, single, json))?
+        while at == 0 || at < lines.len() {
+            for chunk in batch_chunks(m, weights, lines, at, single, json) {
+                std.io.StdoutWriter.write_bytes(mut out, chunk)?
+            }
             at += BATCH
         }
-        if json { std.io.StdoutWriter.write_bytes(mut out, std.bytes.of_str("\n"))? }
+        if json { std.io.StdoutWriter.write_byte(mut out, '\n')? }
         std.io.StdoutWriter.finish(move out)?
     }
 }

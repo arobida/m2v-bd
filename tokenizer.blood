@@ -23,23 +23,76 @@ struct VocabTable {
     starts: Vec<u64>
 }
 
+@derive(Copy, Eq, Ord)
+priv struct SortKey {
+    prefix: u64
+    rev_idx: u32
+}
+
 /// A duplicated key keeps its last value.
 fn table_new(move entries: Vec<VocabEntry>) -> VocabTable {
-    // The sort is stable and `dedup_by` keeps the first of a run, so start from the back.
-    entries.reverse()
-    entries.sort_by { a, b => std.text.cmp(a.key, b.key) }
-    entries.dedup_by { a, b => a.key == b.key }
-    let prefixes = [key_prefix(e.key) for e in entries]
-    let starts: Vec<u64> = Vec.filled(257, entries.len())
+    let n = entries.len()
+    if n == 0 {
+        return VocabTable { entries: [], prefixes: [], starts: Vec.filled(257, 0) }
+    }
+    // Bucket by first byte, then sort `(prefix, rev_idx)` so equal keys only need `std.text.cmp`.
+    // Smaller `rev_idx` means a later original entry, so keeping the first of a run keeps the last.
+    let counts: [u64; 256] = [0; 256]
+    let raw: Vec<SortKey> = Vec.with_capacity(n)
+    for i in 0..n {
+        let prefix = key_prefix(entries[i].key)
+        counts[prefix >> 56] += 1
+        raw.push(SortKey { prefix, rev_idx: (n - 1 - i).to_u32() })
+    }
+    let offsets: [u64; 257] = [0; 257]
+    for b in 0..256 { offsets[b + 1] = offsets[b] + counts[b] }
+    let pos: [u64; 257] = offsets
+    let keys: Vec<SortKey> = Vec.filled(n, SortKey { prefix: 0, rev_idx: 0 })
+    for k in raw {
+        let b = k.prefix >> 56
+        let at = pos[b]
+        keys[at] = k
+        pos[b] = at + 1
+    }
+    for b in 0..256 {
+        let lo = offsets[b]
+        let hi = offsets[b + 1]
+        if hi - lo > 1 { std.slice.sort_unstable(mut keys.items.slice_mut(lo, hi)) }
+    }
+    let run: u64 = 0
+    while run < n {
+        let p = keys[run].prefix
+        let end = run + 1
+        while end < n && keys[end].prefix == p { end += 1 }
+        if end - run > 1 {
+            std.slice.sort_unstable_by(mut keys.items.slice_mut(run, end)) { a, b =>
+                let oa = n - 1 - a.rev_idx.to_u64()
+                let ob = n - 1 - b.rev_idx.to_u64()
+                let c = std.text.cmp(entries[oa].key, entries[ob].key)
+                if c is .Equal { a.rev_idx.cmp(b.rev_idx) } else { c }
+            }
+        }
+        run = end
+    }
+    let out: Vec<VocabEntry> = Vec.with_capacity(n)
+    let prefixes: Vec<u64> = Vec.with_capacity(n)
+    for k in keys {
+        let orig = n - 1 - k.rev_idx.to_u64()
+        if !out.is_empty() && out[out.len() - 1].key == entries[orig].key { continue }
+        let e = std.mem.replace(mut entries[orig], VocabEntry { key: "", id: 0 })
+        out.push(move e)
+        prefixes.push(k.prefix)
+    }
+    let starts: Vec<u64> = Vec.filled(257, out.len())
     let next: u64 = 0
-    for i in 0..entries.len() {
-        if entries[i].key.is_empty() { continue }
-        while next <= entries[i].key.byte(0).to_u64() {
+    for i in 0..out.len() {
+        if out[i].key.is_empty() { continue }
+        while next <= out[i].key.byte(0).to_u64() {
             starts[next] = i
             next += 1
         }
     }
-    VocabTable { entries, prefixes, starts }
+    VocabTable { entries: out, prefixes, starts }
 }
 
 /// The first 8 bytes, zero-padded, as a number that sorts like the bytes.
@@ -254,6 +307,15 @@ fn bert_flags(norm: std.json.Cursor) -> BertFlags fails { std.json.Bad, BadToken
     BertFlags { lowercase, clean_text, handle_chinese_chars, strip_accents }
 }
 
+priv fn kth_length(hist: [u64; 256], overflow: [u64], k: u64) -> u64 {
+    let seen: u64 = 0
+    for len in 0..256 {
+        seen += hist[len]
+        if seen > k { return len }
+    }
+    overflow[k - seen]
+}
+
 fn parse_tokenizer(bytes: [u8]) -> Tokenizer fails { std.json.Bad, BadTokenizer, std.Malformed } {
     let file = json_split(bytes, ["model"])?
     let root = std.json.Cursor.new(file.small)
@@ -270,9 +332,16 @@ fn parse_tokenizer(bytes: [u8]) -> Tokenizer fails { std.json.Bad, BadTokenizer,
     } else {
         fail unsupported("model is not WordPiece, Unigram or BPE")
     }
-    let lengths = [e.key.char_count() for e in vocab.entries]
+    let hist: [u64; 256] = [0; 256]
+    let overflow: Vec<u64> = []
+    let total_lengths: u64 = 0
     let bound: u64 = 0
-    for e in vocab.entries { bound = std.num.max(bound, e.id.to_u64() + 1) }
+    for e in vocab.entries {
+        let len = e.key.char_count()
+        if len < 256 { hist[len] += 1 } else { overflow.push(len) }
+        total_lengths += 1
+        bound = std.num.max(bound, e.id.to_u64() + 1)
+    }
     // Unigram counts repeated pieces too: its ids are list positions.
     let vocab_size = if model is .Unigram(_) { bound } else { vocab.entries.len() }
 
@@ -299,7 +368,9 @@ fn parse_tokenizer(bytes: [u8]) -> Tokenizer fails { std.json.Bad, BadTokenizer,
             } else {
                 if max_added is .Some(max) && (max >= vocab_size || vocab_size == 0) { id = max + 1 }
                 if id > std.u32.MAX.to_u64() { fail unsupported("added token id does not fit in u32") }
-                lengths.push(key.char_count())
+                let len = key.char_count()
+                if len < 256 { hist[len] += 1 } else { overflow.push(len) }
+                total_lengths += 1
             }
             max_added = .Some(std.num.max(max_added ?? 0, id))
             bound = std.num.max(bound, id + 1)
@@ -324,14 +395,14 @@ fn parse_tokenizer(bytes: [u8]) -> Tokenizer fails { std.json.Bad, BadTokenizer,
     special_entries.reverse()
     for e in special_entries { normalized_entries.push(e.clone()) }
 
-    lengths.sort()
-    let mid = lengths.len() / 2
-    let median_token_length: u64 = if lengths.is_empty() {
+    if !overflow.is_empty() { overflow.sort() }
+    let mid = total_lengths / 2
+    let median_token_length: u64 = if total_lengths == 0 {
         1
-    } else if lengths.len() % 2 == 1 {
-        lengths[mid]
+    } else if total_lengths % 2 == 1 {
+        kth_length(hist, overflow, mid)
     } else {
-        (lengths[mid - 1] + lengths[mid]) / 2
+        (kth_length(hist, overflow, mid - 1) + kth_length(hist, overflow, mid)) / 2
     }
 
     Tokenizer {

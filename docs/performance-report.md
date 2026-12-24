@@ -93,6 +93,12 @@ Encoding these queries takes about 5–8 ms, so most of the time goes elsewhere.
 - **Then try larger `CHUNK` and `BATCH` values.** They are [8 and 1,024](../main.blood#L79-L82), so 100k texts take 98 rounds that each wait for all workers. Larger batches use more memory.
 - **Decide on [`commit_durable(.Stable)`](../main.blood#L167).** It asks for the strongest flush the system has. Weakening it could save up to roughly 19 ms on this output, but a power loss could then lose a file the command reported as written. This is a product decision, not a free optimization.
 
+**Measured result ([`2026-12-24-205317`](benchmarks/2026-12-24-205317/report.md)):**
+- `100k queries to JSON, 2M`: **117.6 → 84.7 ms** (ratio **0.47 → 0.34**, −27%) from zero-copy `lines_views`, per-chunk `Bytes` formatting (`push_json_row` + `model_encode_into`), direct `AtomicFile.write_all` chunks, and `CHUNK = 32` / `BATCH = 4096`.
+- `4k documents to JSON, 8M`: **54.6 → 50.0 ms** (ratio **0.61 → 0.58**).
+- `4k code documents to JSON, code-16M-v2`: **113.5 → 134.9 ms** (ratio **0.25 → 0.32**, +29%), likely from coarser dynamic chunking (`CHUNK = 32` vs. `8`) creating stragglers on uneven, long code documents.
+- `commit_durable(.Stable)` was kept unchanged for durability.
+
 ### 3.2 Multilingual Load Time (404.6 ms, 583.6 MB)
 
 Targets: [`unigram.blood`](../unigram.blood), [`tokenizer.blood`](../tokenizer.blood), [`model.blood`](../model.blood)
@@ -102,6 +108,11 @@ First time the stages separately (e.g. with `blood profile`): reading files, JSO
 - **Parse each vocab entry once.** [`unigram_vocab`](../unigram.blood#L182) goes through each `[piece, score]` pair with `json_len`, `index(0)` and `index(1)`. Read it in sequence instead, still rejecting entries that do not have exactly two items.
 - **Map the weights instead of reading them.** Blood has `std.sys.Fs.mmap_ro_os`, which returns a **`linear` (`?Discard`) `std.ReadMap`**. Storing `ReadMap` inside `StaticModel` would make `StaticModel` and `Encoder` `linear` as well (no implicit drop, no `Clone`, requiring `<T: ?Discard>` in generics and explicit `defer` release everywhere). To keep the library API affine, either expose a scoped helper (`Encoder.with_mmap(path) { m => ... }`) or hold the `ReadMap` in [`main.blood`](../main.blood) with `defer` outside `StaticModel`. The mapping is only safe if nobody else writes the file while it is in use.
 - **Only if the timings justify it:** avoid the nested [`json_split`](../tokenizer.blood#L149) passes over `vocab`, pre-size the [`trie_new`](../unigram.blood#L33) vectors, and replace [`lengths.sort()`](../tokenizer.blood#L327) with a histogram.
+
+**Measured result ([`2026-12-24-211918`](benchmarks/2026-12-24-211918/report.md)):**
+- Profiling `potion-multilingual-128M` (`391 ms` wall, `555 MiB` RSS) showed `table_new`'s `std.text.cmp` sort (`37.2%` CPU), `serde_f64` (`17.8%`), `unigram_vocab` JSON scans (`5.2%+`), and `lengths.sort()` (`4.7%`), alongside reading 512 MB of weights.
+- `One text, multilingual-128M`: **381.6 → 210.8 ms** (ratio **0.31 → 0.17**, −45%) and peak RSS **583.6 → 91.1 MB** (vs. Rust's 1,988.6 MB) using `mmap_ro_os` in `main.blood` (keeping `StaticModel` and `Encoder` affine via `DenseCore`/`MappedEncoder`), single-pass `unigram_vocab`, `serde_f64_fast`, prefix-bucketed `table_new`, histogram `median_token_length`, and pre-sized `trie_new`.
+- `One text, potion-base-32M`: **42.4 → 16.7 ms** (ratio **0.51 → 0.20**, −61%), peak RSS **17.6 MB**; `8M`: **17.6 → 9.8 ms** (ratio **0.42 → 0.24**); `2M`: **14.7 → 9.8 ms** (ratio **0.41 → 0.27**).
 
 ### 3.3 Shimmer Documents (1.24–1.56× Rust, Except Short Texts in `single`)
 
@@ -116,6 +127,10 @@ In Blood, user packages cannot use `@interior_mut`, so [`SparseModel.encode_docu
 
 "Bit-identical" here means identical to the current Blood output. Shimmer already differs from Rust by up to 4 ulp because of `pow`.
 
+**Measured result ([`2026-12-24-212248`](benchmarks/2026-12-24-212248/report.md)):**
+- Every Shimmer benchmark is now faster than Rust (`0.24`–`0.98×`): `shimmer document queries batch` **21.4 → 13.4 ms** (ratio **1.51 → 0.95**, −37%), `document docs batch` **16.4 → 11.1 ms** (ratio **1.44 → 0.98**, −32%), `document docs single` **23.4 → 16.1 ms** (ratio **1.23 → 0.83**, −32%), `document queries single` **22.4 → 13.5 ms** (ratio **0.40 → 0.24**, −40%), and `query` tasks **0.31`–`0.83×**.
+- Implemented with `u32` CSR indices, in-place `sort_u32()` (removing `token_counts` allocation), closure-free packed `sort_u64()`, and precomputed `data_pow` for `count == 1` single-contributor columns.
+
 ### 3.4 Dense English `queries batch` (1.29–1.39× Rust)
 
 Target: [`model.blood`](../model.blood)
@@ -125,6 +140,28 @@ Target: [`model.blood`](../model.blood)
 - **Pooling is optional.** [`model_pool`](../model.blood#L275) makes separate passes for the sum, mean, norm and final division. Fusing them would also speed up `flat`, but it is not the cause of this gap.
 
 Callers who can use one buffer should use `encode_batch`, which avoids the problem.
+
+**Measured result ([`2026-12-24-212606`](benchmarks/2026-12-24-212606/report.md)):**
+- `potion-base-2M dense queries batch`: **9.1 → 6.7 ms** (ratio **1.51 → 1.11**, −26%) and `queries single`: **6.0 → 5.5 ms** (ratio **1.01 → 0.84**, −17%) using the stack `[u32; 64]` `tokenize_word_piece_stack` fast path in `StaticModel.encode` and `par_map_dynamic(texts, 64)` in `harness.blood.txt`.
+- `potion-base-8M` / `32M` / `blink-8M-int8` `queries batch` improved modestly (**1.38 → 1.31–1.37**); the remaining gap vs. `flat` (`0.81`–`0.96×`) is per-text `Vec<f32>` output allocation. Documents (>64 tokens, uneven lengths) saw a slight uptick with `chunk_len = 64` (`blink-8M-int8 docs batch` **0.74 → 0.86**).
+
+---
+
+### Summary of Completed Steps (Baseline [`2026-12-24-134622`](benchmarks/2026-12-24-134622/report.md) → Final [`2026-12-24-212606`](benchmarks/2026-12-24-212606/report.md))
+
+| Task | Baseline Blood | Final Blood | Baseline Ratio | Final Ratio |
+|---|---:|---:|---:|---:|
+| One text, `potion-base-2M` | 15.7 ms / 17.5 MB | **9.9 ms / 10.8 MB** | 0.42 | **0.27** |
+| One text, `potion-base-8M` | 18.5 ms / 40.2 MB | **9.7 ms / 10.8 MB** | 0.42 | **0.23** |
+| One text, `potion-base-32M` | 44.4 ms / 145.3 MB | **16.5 ms / 17.6 MB** | 0.52 | **0.20** |
+| One text, `multilingual-128M` | 404.6 ms / 583.6 MB | **198.2 ms / 91.0 MB** | 0.30 | **0.16** |
+| 100k queries to JSON, `2M` | 117.6 ms / 35.3 MB | **79.0 ms / 32.6 MB** | 0.47 | **0.32** |
+| 4k documents to JSON, `8M` | 54.6 ms / 67.3 MB | **42.0 ms / 61.6 MB** | 0.61 | **0.49** |
+| 4k code documents to JSON, `code-16M-v2` | 113.5 ms / 77.7 MB | **122.2 ms / 68.7 MB** | 0.25 | **0.29** |
+| `shimmer` document queries `batch` | 22.7 ms | **13.1 ms** | 1.56 | **0.92** |
+| `shimmer` document docs `batch` | 16.7 ms | **11.7 ms** | 1.43 | **1.02** |
+| `shimmer` document docs `single` | 25.0 ms | **16.2 ms** | 1.24 | **0.83** |
+| `potion-base-2M` dense queries `batch` | 7.9 ms | **6.7 ms** | 1.32 | **1.11** |
 
 ---
 
