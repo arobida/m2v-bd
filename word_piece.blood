@@ -44,6 +44,9 @@ fn parse_word_piece(root: std.json.Cursor, model: std.json.Cursor, vocab_json: [
 /// Longest piece a table holds.
 const MAX_PIECE: u64 = 16
 
+/// The `len` of a slot that marks the start of longer pieces.
+const LONG_MARK: u64 = MAX_PIECE + 1
+
 const MAX_PROBES: u64 = 32
 
 /// A piece's bytes packed little-endian and zero-padded, with its length.
@@ -61,6 +64,9 @@ struct PieceTable {
     tags: Vec<u8>
     slots: Vec<PieceSlot>
     shift: u64
+    /// The pieces of more than `MAX_PIECE` bytes. The first `MAX_PIECE` of each
+    /// are in the slots too, with the length `LONG_MARK`.
+    long: VocabTable
 }
 
 struct PieceTables {
@@ -92,22 +98,30 @@ fn piece_table(vocab: VocabTable) -> Option<PieceTable> {
     let shift = 64 - bits
     for e in vocab.entries {
         let key: [u8] = e.key
-        if key.is_empty() || key.len() > MAX_PIECE { continue }
+        if key.is_empty() { continue }
+        let len = std.num.min(key.len(), LONG_MARK)
         let lo = load_word(key, 0)
         let hi = load_word(key, 8)
         let h = piece_hash(lo, hi)
         let i = h >> shift
         let probes: u64 = 1
+        let marked = false
         while tags[i] != 0 {
+            if len == LONG_MARK && slots[i].len.to_u64() == len && slots[i].lo == lo && slots[i].hi == hi {
+                marked = true
+                break
+            }
             // Keys are untrusted: colliding ones would make every lookup walk them all.
             if probes == MAX_PROBES { return .None }
             probes += 1
             i = (i + 1) & (size - 1)
         }
+        if marked { continue }
         tags[i] = ((h >> (shift - 7)) & 0x7F).to_u8() | 0x80
-        slots[i] = PieceSlot { lo, hi, len: key.len().to_u32(), id: e.id }
+        slots[i] = PieceSlot { lo, hi, len: len.to_u32(), id: e.id }
     }
-    .Some(PieceTable { tags, slots, shift })
+    let long = table_new([VocabEntry { key: e.key.clone(), id: e.id } for e in vocab.entries if e.key.len() > MAX_PIECE])
+    .Some(PieceTable { tags, slots, shift, long })
 }
 
 /// The id of the `len`-byte piece packed into `(lo, hi)`, zero past `len`.
@@ -127,6 +141,25 @@ fn PieceTable.get(p: PieceTable, lo: u64, hi: u64, len: u64) -> Option<u32> {
             break
         }
         i = (i + 1) & mask
+    }
+    .None
+}
+
+/// The longest piece starting at `at`, with its length, as `table_longest` on the vocab.
+fn PieceTable.longest(p: PieceTable, s: [u8], at: u64) -> Option<(u32, u64)> {
+    let left = s.len() - at
+    let lo = load_word(s, at)
+    let hi = load_word(s, at + 8)
+    if left > MAX_PIECE && p.get(lo, hi, LONG_MARK) is .Some(_) && table_longest(p.long, s, at) is .Some(found) {
+        return .Some(found)
+    }
+    let n = std.num.min(left, MAX_PIECE)
+    while n > 0 {
+        // Pieces are UTF-8, so none ends inside a character.
+        if n == left || s[at + n] & 0xC0 != 0x80 {
+            if p.get(low_bytes(lo, n), if n > 8 { low_bytes(hi, n - 8) } else { 0 }, n) is .Some(id) { return .Some((id, n)) }
+        }
+        n -= 1
     }
     .None
 }
@@ -420,16 +453,17 @@ fn word_to_ids(t: Tokenizer, w: WordPiece, word: str, chars: u64, mut out: Vec<u
         out.push(t.unk_id)
         return
     }
-    // Most words are one piece, and nothing matches longer than the whole word.
-    if table_get(t.vocab, word) is .Some(id) {
-        out.push(id)
-        return
-    }
     let mark = out.len()
     let start: u64 = 0
     while start < word.len() {
         // One call per branch: `if` as an argument would clone the table.
-        let found = if start == 0 { table_longest(t.vocab, word, start) } else { table_longest(w.cont, word, start) }
+        let found = if w.tables is .Some(tables) {
+            if start == 0 { tables.first.longest(word, start) } else { tables.cont.longest(word, start) }
+        } else if start == 0 {
+            table_longest(t.vocab, word, start)
+        } else {
+            table_longest(w.cont, word, start)
+        }
         let .Some((id, n)) = found else {
             out.truncate(mark)
             out.push(t.unk_id)
@@ -445,8 +479,9 @@ fn word_piece_span(t: Tokenizer, w: WordPiece, span: [u32], mut out: Vec<u32>) {
     let word = ""
     let chars: u64 = 0
     for c in span {
-        let space = ucd_is_whitespace(c)
-        let punct = !space && is_punct(c)
+        let class = w.bert.classes.get(c)
+        let space = class & IS_SPACE != 0
+        let punct = !space && class & IS_PUNCT != 0
         if chars > 0 && (space || punct || w.fixed_length == .Some(chars)) {
             word_to_ids(t, w, word, chars, mut out)
             word.clear()

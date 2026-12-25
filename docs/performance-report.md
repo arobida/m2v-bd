@@ -205,7 +205,7 @@ Callers who can use one buffer should use `encode_batch`, which avoids the probl
 - **Writes.** `write_json` joins chunks into writes of about 1 MB. Overlapping writes with encoding gained nothing without the joining, and parallel `pwrite` was slower.
 - **Open question.** Multilingual `queries batch` and `docs single` encoding measured about 10% slower in two runs, possibly from the flat trie; the other four modes did not.
 - **`blink-code-16M`.** Measured since [2026-12-25 02:43](benchmarks/2026-12-25-024302/report.md). Encoding 4k code documents to JSON takes 50.9 ms, against 117.1 in Rust. The large `queries batch` gap in the first runs (1.21–1.26) was a measuring error: with 7 passes per process instead of 2 it is 0.98 ([2026-12-25 03:12](benchmarks/2026-12-25-031241/report.md)). Encoding alone in that run, the F32 model is 6–11% slower than Rust in four of six modes, and the int8 model is faster in all six.
-- **Open: `blink-multilingual-64M`.** Encoding is 2.7–4.1 times slower than Rust ([2026-12-25 03:19](benchmarks/2026-12-25-031914/report.md)). Non-ASCII words go through binary searches of the sorted vocab in `word_to_ids` in [`word_piece.blood`](../word_piece.blood) instead of the hash tables.
+- **`blink-multilingual-64M`.** Encoding was 2.7–4.1 times slower than Rust ([2026-12-25 03:19](benchmarks/2026-12-25-031914/report.md)). Hashing non-ASCII words and added tokens, and classifying characters by table, cut Blood's time by 50–63% ([2026-12-25 03:30](benchmarks/2026-12-25-033010/report.md)). It is still about 1.3–1.7 times slower than Rust's times from the earlier, quieter run.
 
 ---
 

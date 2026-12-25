@@ -381,6 +381,11 @@ test "model fields in any order, repeated, null or followed by junk" {
     assert refusal(std.bytes.of_str(absent)) == "unsupported tokenizer: missing `merges`"
 }
 
+test "the character classes agree with the Unicode tables" {
+    let classes = char_classes()
+    for c in 0..0x10000 { assert classes.get(c.to_u32()) == char_class(c.to_u32()) }
+}
+
 test "ASCII shortcuts agree with the generated tables" {
     for c in 0..0x80 {
         let c = c.to_u32()
@@ -504,6 +509,22 @@ test "trie_get agrees with table_get" {
         let t = table_new([VocabEntry { key: keys[i].clone(), id: i.to_u32() } for i in 0..keys.len()])
         let trie = trie_new(t, [])?
         for s in probes { assert trie_get(trie, s) == table_get(t, s) }
+    }
+}
+
+test "the piece table finds the same longest piece as the sorted vocab" {
+    // Around 8 and 16 bytes, in characters of 1 to 4 bytes.
+    let keys: Vec<str> = ["a", "ab", "\0", "é", "éa", "по", "поис", "поискпои", "поискпоис", "поискпоискпо", "東京", "東京タワー", "東京タワーは", "🐱", "🐱🐱🐱🐱", "🐱🐱🐱🐱🐱", "abcdefgh", "abcdefghijklmnop", "abcdefghijklmnopq", "abcdefghijklmnopqrs", "ABCDEFGHIJKLMNOPQR"]
+    let vocab = table_new([VocabEntry { key: keys[i].clone(), id: i.to_u32() } for i in 0..keys.len()])
+    let .Some(p) = piece_table(vocab) else { assert false
+        return }
+    let words: Vec<str> = ["abcdefghijklmnoz", "abcdefghijklmnopz", "abcdefghijklmnopqrz", "ABCDEFGHIJKLMNOPQz", "zab", "поискпоискпоискпоис", "東京タワーはは東", "🐱🐱🐱a🐱🐱🐱🐱🐱🐱", "aéпо東🐱a\0b", "яяяяяяяяя", "é\0"]
+    for k in keys { words.push(k.clone()) }
+    for word in words {
+        let b = std.bytes.of_str(word)
+        for at in 0..b.len() {
+            if b[at] & 0xC0 != 0x80 { assert p.longest(b, at) == table_longest(vocab, b, at) }
+        }
     }
 }
 

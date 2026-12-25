@@ -1,0 +1,51 @@
+{"why": "Measure hashing non-ASCII words and added tokens and classifying characters by table, meant to speed up blink-multilingual-64M.", "date": "2026-12-25 03:30:10", "commit": "8142790", "dirty": true, "source": "764989fd329b", "data": "81a18aef50e1", "load": 5.7}
+{"part": "cli", "task": "One text, blink-8M", "rust_ms": 43.41, "blood_ms": 10.96, "rust_mb": 76.4, "blood_mb": 11.1, "same_output": true}
+{"part": "cli", "task": "One text, blink-code-16M", "rust_ms": 71.27, "blood_ms": 18.45, "rust_mb": 161.1, "blood_mb": 21.6, "same_output": true}
+{"part": "cli", "task": "One text, blink-multilingual-64M", "rust_ms": 216.62, "blood_ms": 160.66, "rust_mb": 596.6, "blood_mb": 79.4, "same_output": true}
+{"part": "cli", "task": "100k queries to JSON, blink-8M", "rust_ms": 891.2, "blood_ms": 176.87, "rust_mb": 194.2, "blood_mb": 85.0, "same_output": true}
+{"part": "cli", "task": "4k documents to JSON, blink-8M", "rust_ms": 95.16, "blood_ms": 52.38, "rust_mb": 90.9, "blood_mb": 63.9, "same_output": true}
+{"part": "cli", "task": "4k code documents to JSON, blink-code-16M", "rust_ms": 121.54, "blood_ms": 56.19, "rust_mb": 177.5, "blood_mb": 89.2, "same_output": true}
+{"part": "encode", "task": "blink-8M dense queries flat", "rust_ms": 14.29, "blood_ms": 10.37, "same_output": true}
+{"part": "encode", "task": "blink-8M dense docs flat", "rust_ms": 14.04, "blood_ms": 8.86, "same_output": true}
+{"part": "encode", "task": "blink-8M dense queries batch", "rust_ms": 20.14, "blood_ms": 14.14, "same_output": true}
+{"part": "encode", "task": "blink-8M dense docs batch", "rust_ms": 13.7, "blood_ms": 8.94, "same_output": true}
+{"part": "encode", "task": "blink-8M dense queries single", "rust_ms": 12.18, "blood_ms": 11.19, "same_output": true}
+{"part": "encode", "task": "blink-8M dense docs single", "rust_ms": 12.38, "blood_ms": 12.44, "same_output": true}
+{"part": "encode", "task": "blink-8M-int8 dense queries flat", "rust_ms": 9.68, "blood_ms": 7.75, "same_output": true}
+{"part": "encode", "task": "blink-8M-int8 dense docs flat", "rust_ms": 10.84, "blood_ms": 5.19, "same_output": true}
+{"part": "encode", "task": "blink-8M-int8 dense queries batch", "rust_ms": 19.75, "blood_ms": 9.24, "same_output": true}
+{"part": "encode", "task": "blink-8M-int8 dense docs batch", "rust_ms": 10.72, "blood_ms": 5.44, "same_output": true}
+{"part": "encode", "task": "blink-8M-int8 dense queries single", "rust_ms": 11.2, "blood_ms": 8.77, "same_output": true}
+{"part": "encode", "task": "blink-8M-int8 dense docs single", "rust_ms": 10.39, "blood_ms": 7.39, "same_output": true}
+{"part": "encode", "task": "blink-code-16M dense queries flat", "rust_ms": 17.49, "blood_ms": 13.5, "same_output": true}
+{"part": "encode", "task": "blink-code-16M dense docs flat", "rust_ms": 15.11, "blood_ms": 12.14, "same_output": true}
+{"part": "encode", "task": "blink-code-16M dense queries batch", "rust_ms": 18.82, "blood_ms": 16.52, "same_output": true}
+{"part": "encode", "task": "blink-code-16M dense docs batch", "rust_ms": 16.15, "blood_ms": 12.53, "same_output": true}
+{"part": "encode", "task": "blink-code-16M dense queries single", "rust_ms": 14.79, "blood_ms": 14.92, "same_output": true}
+{"part": "encode", "task": "blink-code-16M dense docs single", "rust_ms": 16.0, "blood_ms": 18.13, "same_output": true}
+{"part": "encode", "task": "blink-code-16M-int8 dense queries flat", "rust_ms": 14.79, "blood_ms": 10.35, "same_output": true}
+{"part": "encode", "task": "blink-code-16M-int8 dense docs flat", "rust_ms": 10.16, "blood_ms": 7.99, "same_output": true}
+{"part": "encode", "task": "blink-code-16M-int8 dense queries batch", "rust_ms": 15.91, "blood_ms": 13.54, "same_output": true}
+{"part": "encode", "task": "blink-code-16M-int8 dense docs batch", "rust_ms": 10.04, "blood_ms": 8.34, "same_output": true}
+{"part": "encode", "task": "blink-code-16M-int8 dense queries single", "rust_ms": 13.44, "blood_ms": 11.14, "same_output": true}
+{"part": "encode", "task": "blink-code-16M-int8 dense docs single", "rust_ms": 14.59, "blood_ms": 11.98, "same_output": true}
+{"part": "encode", "task": "blink-multilingual-64M dense queries flat", "rust_ms": 55.83, "blood_ms": 59.97, "same_output": true}
+{"part": "encode", "task": "blink-multilingual-64M dense docs flat", "rust_ms": 23.05, "blood_ms": 20.31, "same_output": true}
+{"part": "encode", "task": "blink-multilingual-64M dense queries batch", "rust_ms": 54.56, "blood_ms": 65.09, "same_output": true}
+{"part": "encode", "task": "blink-multilingual-64M dense docs batch", "rust_ms": 18.79, "blood_ms": 21.29, "same_output": true}
+{"part": "encode", "task": "blink-multilingual-64M dense queries single", "rust_ms": 57.36, "blood_ms": 68.32, "same_output": true}
+{"part": "encode", "task": "blink-multilingual-64M dense docs single", "rust_ms": 21.97, "blood_ms": 28.04, "same_output": true}
+{"part": "encode", "task": "blink-multilingual-64M-int8 dense queries flat", "rust_ms": 34.82, "blood_ms": 46.93, "same_output": true}
+{"part": "encode", "task": "blink-multilingual-64M-int8 dense docs flat", "rust_ms": 12.8, "blood_ms": 16.46, "same_output": true}
+{"part": "encode", "task": "blink-multilingual-64M-int8 dense queries batch", "rust_ms": 36.61, "blood_ms": 49.98, "same_output": true}
+{"part": "encode", "task": "blink-multilingual-64M-int8 dense docs batch", "rust_ms": 11.21, "blood_ms": 16.41, "same_output": true}
+{"part": "encode", "task": "blink-multilingual-64M-int8 dense queries single", "rust_ms": 51.67, "blood_ms": 53.55, "same_output": true}
+{"part": "encode", "task": "blink-multilingual-64M-int8 dense docs single", "rust_ms": 19.61, "blood_ms": 26.31, "same_output": true}
+{"part": "encode", "task": "shimmer query queries batch", "rust_ms": 15.46, "blood_ms": 5.38, "same_output": false}
+{"part": "encode", "task": "shimmer query docs batch", "rust_ms": 15.08, "blood_ms": 6.01, "same_output": false}
+{"part": "encode", "task": "shimmer query queries single", "rust_ms": 18.78, "blood_ms": 5.87, "same_output": false}
+{"part": "encode", "task": "shimmer query docs single", "rust_ms": 11.83, "blood_ms": 7.94, "same_output": false}
+{"part": "encode", "task": "shimmer document queries batch", "rust_ms": 18.21, "blood_ms": 12.55, "same_output": false}
+{"part": "encode", "task": "shimmer document docs batch", "rust_ms": 12.49, "blood_ms": 11.86, "same_output": false}
+{"part": "encode", "task": "shimmer document queries single", "rust_ms": 59.96, "blood_ms": 13.68, "same_output": false}
+{"part": "encode", "task": "shimmer document docs single", "rust_ms": 20.09, "blood_ms": 16.74, "same_output": false}

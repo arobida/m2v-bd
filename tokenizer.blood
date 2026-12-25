@@ -209,6 +209,8 @@ pub struct Tokenizer {
     added: Vec<AddedToken>
     /// Contents matched on the raw text, to indices into `added`.
     added_raw: VocabTable
+    /// The same tokens hashed: some models have tens of thousands.
+    added_pieces: Option<PieceTable>
     /// Normalized contents matched on the normalized text, to indices into `added`.
     added_normalized: VocabTable
     unk_id: u32
@@ -335,12 +337,12 @@ fn pre_tokenizer_length(p: std.json.Cursor) -> Option<Option<u64>> fails { std.j
     .None
 }
 
-@derive(Copy)
 struct BertFlags {
     lowercase: bool
     clean_text: bool
     handle_chinese_chars: bool
     strip_accents: bool
+    classes: CharClasses
 }
 
 fn bert_flags(norm: std.json.Cursor) -> BertFlags fails { std.json.Bad, BadTokenizer } {
@@ -349,7 +351,7 @@ fn bert_flags(norm: std.json.Cursor) -> BertFlags fails { std.json.Bad, BadToken
     let handle_chinese_chars = json_required(norm, "handle_chinese_chars")?.as_bool()?
     let strip_accents = lowercase
     if json_opt(norm, "strip_accents")? is .Some(c) { strip_accents = c.as_bool()? }
-    BertFlags { lowercase, clean_text, handle_chinese_chars, strip_accents }
+    BertFlags { lowercase, clean_text, handle_chinese_chars, strip_accents, classes: char_classes() }
 }
 
 priv fn kth_length(hist: [u64; 256], overflow: [u64], k: u64) -> u64 {
@@ -480,10 +482,12 @@ fn finish_tokenizer(
         (kth_length(hist, overflow, mid - 1) + kth_length(hist, overflow, mid)) / 2
     }
 
+    let added_raw = table_new(move raw_entries)
     Tokenizer {
         vocab,
         added,
-        added_raw: table_new(move raw_entries),
+        added_pieces: piece_table(added_raw),
+        added_raw,
         added_normalized: table_new(move normalized_entries),
         unk_id,
         median_token_length,
@@ -587,13 +591,55 @@ fn nfc(chars: [u32]) -> Vec<u32> {
     out
 }
 
+const IS_OTHER: u8 = 1
+const IS_SPACE: u8 = 2
+const IS_PUNCT: u8 = 4
+const HAS_LOWERCASE: u8 = 8
+
+/// The `IS_*` and `HAS_LOWERCASE` bits of every character below 0x10000, to
+/// not search the Unicode tables several times for each one.
+struct CharClasses { bits: Vec<u8> }
+
+fn char_classes() -> CharClasses {
+    let bits: Vec<u8> = Vec.filled(0x10000, 0)
+    for c in 0..0x80 { bits[c] = char_class(c.to_u32()) }
+    mark_ranges(mut bits, OTHER_LO, OTHER_HI, IS_OTHER)
+    mark_ranges(mut bits, SPACE_LO, SPACE_HI, IS_SPACE)
+    mark_ranges(mut bits, PUNCT_LO, PUNCT_HI, IS_PUNCT)
+    mark_ranges(mut bits, LOWER_FROM, LOWER_FROM, HAS_LOWERCASE)
+    bits[0x130] |= HAS_LOWERCASE
+    CharClasses { bits }
+}
+
+fn mark_ranges(mut bits: Vec<u8>, lo: [u32], hi: [u32], bit: u8) {
+    for i in 0..lo.len() {
+        for c in std.num.max(lo[i], 0x80).to_u64()..std.num.min(hi[i].to_u64() + 1, bits.len()) { bits[c] |= bit }
+    }
+}
+
+/// The class of `c`, from the Unicode tables.
+fn char_class(c: u32) -> u8 {
+    let lower: Vec<u32> = []
+    ucd_push_lowercase(mut lower, c)
+    (if ucd_is_other(c) { IS_OTHER } else { 0 })
+        | (if ucd_is_whitespace(c) { IS_SPACE } else { 0 })
+        | (if is_punct(c) { IS_PUNCT } else { 0 })
+        | (if lower.len() != 1 || lower[0] != c { HAS_LOWERCASE } else { 0 })
+}
+
+@inline(always)
+fn CharClasses.get(k: CharClasses, c: u32) -> u8 {
+    if c.to_u64() < k.bits.len() { k.bits[c.to_u64()] } else { char_class(c) }
+}
+
 fn normalize(bert: BertFlags, chars: [u32]) -> Vec<u32> {
     let staged: Vec<u32> = []
     for c in chars {
         if bert.clean_text {
+            let class = bert.classes.get(c)
             let layout = c == '\t' || c == '\n' || c == '\r'
-            if c == 0 || c == 0xFFFD || (!layout && ucd_is_other(c)) { continue }
-            if layout || ucd_is_whitespace(c) {
+            if c == 0 || c == 0xFFFD || (!layout && class & IS_OTHER != 0) { continue }
+            if layout || class & IS_SPACE != 0 {
                 staged.push(' ')
                 continue
             }
@@ -610,7 +656,7 @@ fn normalize(bert: BertFlags, chars: [u32]) -> Vec<u32> {
     let out: Vec<u32> = []
     for c in staged {
         if bert.strip_accents && ucd_is_nonspacing_mark(c) { continue }
-        if bert.lowercase { ucd_push_lowercase(mut out, c) } else { out.push(c) }
+        if bert.lowercase && bert.classes.get(c) & HAS_LOWERCASE != 0 { ucd_push_lowercase(mut out, c) } else { out.push(c) }
     }
     out
 }
@@ -668,7 +714,8 @@ struct Piece {
 }
 
 /// Splits `text` at the leftmost-longest matches of the added tokens in `table`; empty without a match.
-fn split_added(t: Tokenizer, table: VocabTable, text: str) -> Vec<Piece> {
+/// `hashed` is `table` as a piece table, if there is one.
+fn split_added(t: Tokenizer, table: VocabTable, hashed: Option<PieceTable>, text: str) -> Vec<Piece> {
     let pieces: Vec<Piece> = []
     let start: u64 = 0
     let bytes: [u8] = text
@@ -693,7 +740,8 @@ fn split_added(t: Tokenizer, table: VocabTable, text: str) -> Vec<Piece> {
             continue
         }
         // A UTF-8 key cannot match starting at a continuation byte.
-        let .Some((index, n)) = table_longest(table, text, i) else {
+        let found = if hashed is .Some(h) { h.longest(bytes, i) } else { table_longest(table, bytes, i) }
+        let .Some((index, n)) = found else {
             i += 1
             continue
         }
@@ -735,7 +783,7 @@ fn encode_text(t: Tokenizer, text: str, limit: u64, mut out: Vec<u32>) {
         return
     }
     let normalized = chars_str(chars)
-    let pieces = split_added(t, t.added_normalized, normalized)
+    let pieces = split_added(t, t.added_normalized, .None, normalized)
     if pieces.is_empty() { encode_span(t, chars, mut out) }
     for q in pieces {
         if q.id is .Some(id) { out.push(id) } else { encode_span(t, str_chars(normalized[q.from..q.to]), mut out) }
@@ -744,7 +792,7 @@ fn encode_text(t: Tokenizer, text: str, limit: u64, mut out: Vec<u32>) {
 
 /// Raw added tokens are matched before normalization, normalized ones after it.
 fn encode(t: Tokenizer, text: str, limit: u64, mut out: Vec<u32>) {
-    let pieces = split_added(t, t.added_raw, text)
+    let pieces = split_added(t, t.added_raw, t.added_pieces, text)
     if pieces.is_empty() { encode_text(t, text, limit, mut out) }
     for p in pieces {
         if p.id is .Some(id) { out.push(id) } else { encode_text(t, text[p.from..p.to], limit, mut out) }
