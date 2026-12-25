@@ -21,6 +21,8 @@ fn json_with(normalizer: str, pre: str, added: str, max_chars: str) -> Vec<u8> {
 
 const NORM: str = r#"{"type":"BertNormalizer","clean_text":true,"handle_chinese_chars":true,"strip_accents":null,"lowercase":true}"#
 const CASED: str = r#"{"type":"BertNormalizer","clean_text":true,"handle_chinese_chars":true,"strip_accents":null,"lowercase":false}"#
+const ACCENTS: str = r#"{"type":"BertNormalizer","clean_text":true,"handle_chinese_chars":true,"strip_accents":false,"lowercase":true}"#
+const RAW: str = r#"{"type":"BertNormalizer","clean_text":false,"handle_chinese_chars":false,"strip_accents":false,"lowercase":true}"#
 const PRE: str = r#"{"type":"BertPreTokenizer"}"#
 const ADDED: str = r#"[{"id":99,"content":"[CLS]","single_word":false,"lstrip":false,"rstrip":false,"normalized":false},{"id":1,"content":"[MASK]","single_word":false,"lstrip":false,"rstrip":false,"normalized":false},{"id":2,"content":"[MASK]X","single_word":false,"lstrip":false,"rstrip":false,"normalized":false}]"#
 
@@ -434,10 +436,10 @@ test "piece table lookups" {
     for missing in ["b", "\0", "a\0\0\0", "abcdefg", "abcdefghij", "abcdefghijklmnoq"] { assert piece_get(p, missing) is .None }
 }
 
-/// `t` with a normalized added token that no cleaned text holds, which turns the fast path off.
+/// The tokenizer of `json` with a normalized added token that no test text holds, which turns the fast path off.
 fn slow_only(json: [u8]) -> Tokenizer fails { BadTokenizer } {
     let t = Tokenizer.from_json(json)?
-    t.added_normalized = table_new([VocabEntry { key: "\u{1}", id: 0 }])
+    t.added_normalized = table_new([VocabEntry { key: "\u{1}\u{1}", id: 0 }])
     t
 }
 
@@ -453,8 +455,9 @@ test "the WordPiece fast path agrees with the slow one" {
         "abc.abd,[CLS]~e_e 9a ##e ab",
         "",
         "  \t ",
+        "\u{130}ab \u{130}\u{130}\u{130} ab\u{130}, É\u{200d}É é。é中é \u{85}a\u{85}b \u{fffd}é\u{0}é ÉABC中abc",
     ]
-    for norm in [NORM, CASED] {
+    for norm in [NORM, CASED, ACCENTS, RAW] {
         for pre in [PRE, pre_fixed.clone()] {
             for max_chars in ["0", "1", "5", "100"] {
                 let fast = Tokenizer.from_json(json_with(norm, pre, "[]", max_chars))?
@@ -463,6 +466,22 @@ test "the WordPiece fast path agrees with the slow one" {
                     assert all_ids(fast, text) == all_ids(slow, text)
                     for max in 0..12 { assert fast.tokenize(text, .Some(max)) == slow.tokenize(text, .Some(max)) }
                 }
+            }
+        }
+    }
+}
+
+test "the WordPiece fast path agrees with the slow one on random text" {
+    let pre_fixed = r#"{"type":"Sequence","pretokenizers":[{"type":"BertPreTokenizer"},{"type":"FixedLength","length":3}]}"#
+    let alphabet = str_chars("aabbccdeehlo  ,\t\0\u{85}\u{200d}\u{fffd}éÉ\u{130}\u{301}中。я")
+    let seed: u64 = 0x9E3779B97F4A7C15
+    for norm in [NORM, CASED, ACCENTS, RAW] {
+        for pre in [PRE, pre_fixed.clone()] {
+            let fast = Tokenizer.from_json(json_with(norm, pre, "[]", "5"))?
+            let slow = slow_only(json_with(norm, pre, "[]", "5"))?
+            for _ in 0..500 {
+                let text = chars_str(random_chars(mut seed, alphabet, 24))
+                assert all_ids(fast, text) == all_ids(slow, text)
             }
         }
     }

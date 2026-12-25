@@ -63,6 +63,9 @@ struct PieceTable {
     /// 0 is an empty slot, else 0x80 and 7 hash bits. A power of two long, at most a quarter full.
     tags: Vec<u8>
     slots: Vec<PieceSlot>
+    /// By `lens_slot` of a piece's first `LENS_MIN` bytes: bit `n` is set if some piece there has the
+    /// `len` `n + LENS_MIN`. Other pieces may share the entry, so a set bit still needs a lookup.
+    lens: Vec<u16>
     shift: u64
     /// The pieces of more than `MAX_PIECE` bytes. The first `MAX_PIECE` of each
     /// are in the slots too, with the length `LONG_MARK`.
@@ -80,6 +83,13 @@ fn piece_tables(vocab: VocabTable, cont: VocabTable) -> Option<PieceTables> {
     .Some(PieceTables { first, cont: rest })
 }
 
+/// Pieces of fewer bytes are not in `PieceTable.lens`.
+const LENS_MIN: u64 = 4
+
+/// The index into `PieceTable.lens`, 16 bits, for text starting with the bytes of `lo`.
+@inline(always)
+fn lens_slot(lo: u64) -> u64 { (lo & 0xFFFFFFFF).wrapping_mul(0x9E3779B97F4A7C15) >> 48 }
+
 /// The hash's home slot is its top bits, its tag the 7 below.
 @inline(always)
 fn piece_hash(lo: u64, hi: u64) -> u64 {
@@ -95,6 +105,7 @@ fn piece_table(vocab: VocabTable) -> Option<PieceTable> {
     }
     let tags: Vec<u8> = Vec.filled(size, 0)
     let slots: Vec<PieceSlot> = Vec.filled(size, PieceSlot { lo: 0, hi: 0, len: 0, id: 0 })
+    let lens: Vec<u16> = Vec.filled(0x10000, 0)
     let shift = 64 - bits
     for e in vocab.entries {
         let key: [u8] = e.key
@@ -117,11 +128,12 @@ fn piece_table(vocab: VocabTable) -> Option<PieceTable> {
             i = (i + 1) & (size - 1)
         }
         if marked { continue }
+        if len >= LENS_MIN { lens[lens_slot(lo)] |= 1 << (len - LENS_MIN).to_u16() }
         tags[i] = ((h >> (shift - 7)) & 0x7F).to_u8() | 0x80
         slots[i] = PieceSlot { lo, hi, len: len.to_u32(), id: e.id }
     }
     let long = table_new([VocabEntry { key: e.key.clone(), id: e.id } for e in vocab.entries if e.key.len() > MAX_PIECE])
-    .Some(PieceTable { tags, slots, shift, long })
+    .Some(PieceTable { tags, slots, lens, shift, long })
 }
 
 /// Builds a `PieceTable` directly from `count` sorted `(id: u32, len: u32, key_bytes)` records
@@ -135,6 +147,7 @@ fn piece_table_from_sorted_bytes(buf: [u8], mut pos: u64, count: u64) -> Option<
     }
     let tags: Vec<u8> = Vec.filled(size, 0)
     let slots: Vec<PieceSlot> = Vec.filled(size, PieceSlot { lo: 0, hi: 0, len: 0, id: 0 })
+    let lens: Vec<u16> = Vec.filled(0x10000, 0)
     let shift = 64 - bits
     let long_entries: Vec<VocabEntry> = []
     for _ in 0..count {
@@ -167,11 +180,12 @@ fn piece_table_from_sorted_bytes(buf: [u8], mut pos: u64, count: u64) -> Option<
             i = (i + 1) & (size - 1)
         }
         if marked { continue }
+        if len >= LENS_MIN { lens[lens_slot(lo)] |= 1 << (len - LENS_MIN).to_u16() }
         tags[i] = ((h >> (shift - 7)) & 0x7F).to_u8() | 0x80
         slots[i] = PieceSlot { lo, hi, len: len.to_u32(), id }
     }
     let long = table_from_sorted(move long_entries)
-    .Some(PieceTable { tags, slots, shift, long })
+    .Some(PieceTable { tags, slots, lens, shift, long })
 }
 
 /// The id of the `len`-byte piece packed into `(lo, hi)`, zero past `len`.
@@ -195,26 +209,44 @@ fn PieceTable.get(p: PieceTable, lo: u64, hi: u64, len: u64) -> Option<u32> {
     .None
 }
 
+/// The longest piece that the `n <= MAX_PIECE` bytes packed into `(lo, hi)` start with, and its length.
+/// Bytes past `n` may be anything.
+@inline(always)
+fn PieceTable.longest_packed(p: PieceTable, lo: u64, hi: u64, n: u64) -> Option<(u32, u64)> {
+    if n >= LENS_MIN {
+        let lens = p.lens[lens_slot(lo)].to_u64() & ((2 << (n - LENS_MIN)) - 1)
+        while lens != 0 {
+            let bit = 63 - lens.leading_zeros()
+            let len = bit + LENS_MIN
+            if p.get(low_bytes(lo, len), if len > 8 { low_bytes(hi, len - 8) } else { 0 }, len) is .Some(id) { return .Some((id, len)) }
+            lens ^= 1 << bit
+        }
+    }
+    let len = std.num.min(n, LENS_MIN - 1)
+    while len > 0 {
+        // Pieces are UTF-8, so none ends inside a character.
+        if len == n || (lo >> (8 * len)) & 0xC0 != 0x80 {
+            if p.get(low_bytes(lo, len), 0, len) is .Some(id) { return .Some((id, len)) }
+        }
+        len -= 1
+    }
+    .None
+}
+
 /// The longest piece starting at `at`, with its length, as `table_longest` on the vocab.
 fn PieceTable.longest(p: PieceTable, s: [u8], at: u64) -> Option<(u32, u64)> {
     let left = s.len() - at
     let lo = load_word(s, at)
     let hi = load_word(s, at + 8)
-    if left > MAX_PIECE && p.get(lo, hi, LONG_MARK) is .Some(_) && table_longest(p.long, s, at) is .Some(found) {
+    if left > MAX_PIECE
+        && p.lens[lens_slot(lo)].to_u64() >> (LONG_MARK - LENS_MIN) != 0
+        && p.get(lo, hi, LONG_MARK) is .Some(_)
+        && table_longest(p.long, s, at) is .Some(found)
+    {
         return .Some(found)
     }
-    let n = std.num.min(left, MAX_PIECE)
-    while n > 0 {
-        // Pieces are UTF-8, so none ends inside a character.
-        if n == left || s[at + n] & 0xC0 != 0x80 {
-            if p.get(low_bytes(lo, n), if n > 8 { low_bytes(hi, n - 8) } else { 0 }, n) is .Some(id) { return .Some((id, n)) }
-        }
-        n -= 1
-    }
-    .None
+    p.longest_packed(lo, hi, std.num.min(left, MAX_PIECE))
 }
-
-// --- ASCII fast path ---------------------------------------------------------
 
 /// The 8 bytes from `at`, little-endian, zero past the end.
 @inline(always)
@@ -277,16 +309,8 @@ fn split_piece(t: Tokenizer, tables: PieceTables, word_lo: u64, word_hi: u64, wo
     let first = true
     let (lo, hi, n) = (word_lo, word_hi, word_len)
     while n > 0 {
-        let len = n
-        let found: Option<u32> = .None
-        while len > 0 {
-            let a = low_bytes(lo, len)
-            let b = if len > 8 { low_bytes(hi, len - 8) } else { 0 }
-            found = if first { tables.first.get(a, b, len) } else { tables.cont.get(a, b, len) }
-            if found is .Some(_) { break }
-            len -= 1
-        }
-        let .Some(id) = found else {
+        let found = if first { tables.first.longest_packed(lo, hi, n) } else { tables.cont.longest_packed(lo, hi, n) }
+        let .Some((id, len)) = found else {
             out.truncate(mark)
             out.push(t.unk_id)
             return
@@ -324,6 +348,8 @@ fn word_piece_fast(t: Tokenizer, w: WordPiece, tables: PieceTables, span: str, l
     let b: [u8] = span
     let longest = std.num.min(MAX_PIECE, std.num.min(w.max_word_chars, w.fixed_length ?? MAX_PIECE))
     let lowercase = w.bert.lowercase
+    let word = std.bytes.Bytes.new()
+    let lower: Vec<u32> = []
     let i: u64 = 0
     while i < b.len() && out.len() < limit {
         let c = b[i]
@@ -363,6 +389,10 @@ fn word_piece_fast(t: Tokenizer, w: WordPiece, tables: PieceTables, span: str, l
                 continue
             }
         }
+        if !w.bert.strip_accents {
+            i = word_piece_word(t, w, span, i, mut word, mut lower, mut out)
+            continue
+        }
         let end = slow_end(b, i)
         word_piece_span(t, w, normalize(w.bert, str_chars(span[i..end])), mut out)
         i = end
@@ -376,16 +406,8 @@ priv fn split_piece_stack(t: Tokenizer, tables: PieceTables, word_lo: u64, word_
     let first = true
     let (lo, hi, n) = (word_lo, word_hi, word_len)
     while n > 0 {
-        let plen = n
-        let found: Option<u32> = .None
-        while plen > 0 {
-            let a = low_bytes(lo, plen)
-            let b = if plen > 8 { low_bytes(hi, plen - 8) } else { 0 }
-            found = if first { tables.first.get(a, b, plen) } else { tables.cont.get(a, b, plen) }
-            if found is .Some(_) { break }
-            plen -= 1
-        }
-        let .Some(id) = found else {
+        let found = if first { tables.first.longest_packed(lo, hi, n) } else { tables.cont.longest_packed(lo, hi, n) }
+        let .Some((id, plen)) = found else {
             len = mark
             if len >= out.len() { return false }
             out[len] = t.unk_id
@@ -498,7 +520,7 @@ priv fn tokenize_word_piece_stack(t: Tokenizer, text: str, max_length: Option<u6
 // --- BertPreTokenizer and WordPiece ------------------------------------------
 
 /// Greedy longest-match-first; a word that cannot be fully split is a single unk.
-fn word_to_ids(t: Tokenizer, w: WordPiece, word: str, chars: u64, mut out: Vec<u32>) {
+fn word_to_ids(t: Tokenizer, w: WordPiece, word: [u8], chars: u64, mut out: Vec<u32>) {
     if chars > w.max_word_chars {
         out.push(t.unk_id)
         return
@@ -522,6 +544,54 @@ fn word_to_ids(t: Tokenizer, w: WordPiece, word: str, chars: u64, mut out: Vec<u
         out.push(id)
         start += n
     }
+}
+
+/// `normalize` and `word_piece_span` in one pass over `text` from `at`, up to where no word is open,
+/// and returns that position. Only without `strip_accents`, when no character affects the next.
+/// `word` and `lower` are scratch space.
+fn word_piece_word(t: Tokenizer, w: WordPiece, text: str, at: u64, mut word: std.bytes.Bytes, mut lower: Vec<u32>, mut out: Vec<u32>) -> u64 {
+    let b: [u8] = text
+    let i = at
+    let chars: u64 = 0
+    // The open word is `text[start..i]`, or `word` once normalizing changed it.
+    let start = at
+    let copied = false
+    while i < b.len() {
+        let c = char_at(text, i)
+        let next = i + std.text.scalar_len(b[i])
+        let class = w.bert.classes.get(c)
+        let layout = c == '\t' || c == '\n' || c == '\r'
+        let drop = w.bert.clean_text && (c == 0 || c == 0xFFFD || (!layout && class & IS_OTHER != 0))
+        if !drop && (class & (IS_SPACE | IS_PUNCT) != 0 || (w.bert.handle_chinese_chars && is_chinese_char(c))) {
+            // Ends the open word, and is seen again without one.
+            if chars > 0 { break }
+            if class & IS_SPACE == 0 { word_to_ids(t, w, b[i..next], 1, mut out) }
+            return next
+        }
+        let changes = drop || (w.bert.lowercase && class & HAS_LOWERCASE != 0)
+        if changes && !copied {
+            word.clear()
+            word.push_bytes(b[start..i])
+            copied = true
+        }
+        lower.clear()
+        if !changes { lower.push(c) } else if !drop { ucd_push_lowercase(mut lower, c) }
+        for d in lower {
+            if w.fixed_length == .Some(chars) {
+                if copied { word_to_ids(t, w, word, chars, mut out) } else { word_to_ids(t, w, b[start..i], chars, mut out) }
+                word.clear()
+                start = i
+                chars = 0
+            }
+            if copied { let _ = word.push_scalar(d) }
+            chars += 1
+        }
+        i = next
+    }
+    if chars > 0 {
+        if copied { word_to_ids(t, w, word, chars, mut out) } else { word_to_ids(t, w, b[start..i], chars, mut out) }
+    }
+    i
 }
 
 /// Pre-tokenize and WordPiece a normalized span with no added tokens.
