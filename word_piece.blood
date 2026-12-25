@@ -24,7 +24,7 @@ fn parse_word_piece(root: std.json.Cursor, model: std.json.Cursor, vocab_json: [
     let prefix = json_required(model, "continuing_subword_prefix")?.as_str()?
     let max_word_chars = json_required(model, "max_input_chars_per_word")?.as_u64()?
 
-    let entries: Vec<VocabEntry> = []
+    let entries: Vec<VocabEntry> = Vec.with_capacity(vocab_json.len() / 16)
     let fields = std.json.Cursor.new(vocab_json)
     while fields.next_field()? is .Some(f) {
         entries.push(VocabEntry { key: f.key_str()?, id: json_u32(f.value)? })
@@ -121,6 +121,56 @@ fn piece_table(vocab: VocabTable) -> Option<PieceTable> {
         slots[i] = PieceSlot { lo, hi, len: len.to_u32(), id: e.id }
     }
     let long = table_new([VocabEntry { key: e.key.clone(), id: e.id } for e in vocab.entries if e.key.len() > MAX_PIECE])
+    .Some(PieceTable { tags, slots, shift, long })
+}
+
+/// Builds a `PieceTable` directly from `count` sorted `(id: u32, len: u32, key_bytes)` records
+/// in `buf` starting at `pos`, without allocating `str`s for keys up to `MAX_PIECE` bytes.
+fn piece_table_from_sorted_bytes(buf: [u8], mut pos: u64, count: u64) -> Option<PieceTable> {
+    let size: u64 = 16
+    let bits: u64 = 4
+    while size < 4 * count {
+        size *= 2
+        bits += 1
+    }
+    let tags: Vec<u8> = Vec.filled(size, 0)
+    let slots: Vec<PieceSlot> = Vec.filled(size, PieceSlot { lo: 0, hi: 0, len: 0, id: 0 })
+    let shift = 64 - bits
+    let long_entries: Vec<VocabEntry> = []
+    for _ in 0..count {
+        if 8 > buf.len() - pos { return .None }
+        let id = std.bytes.load_u32_le(buf, pos)
+        let klen = std.bytes.load_u32_le(buf, pos + 4).to_u64()
+        pos += 8
+        if klen > buf.len() - pos { return .None }
+        let key = buf[pos..pos + klen]
+        pos += klen
+        if klen > MAX_PIECE {
+            let s = try { std.text.from_utf8_slice(key)? } catch { std.Malformed { .. } => return .None }
+            long_entries.push(VocabEntry { key: s, id })
+        }
+        if key.is_empty() { continue }
+        let len = std.num.min(klen, LONG_MARK)
+        let lo = load_word(key, 0)
+        let hi = load_word(key, 8)
+        let h = piece_hash(lo, hi)
+        let i = h >> shift
+        let probes: u64 = 1
+        let marked = false
+        while tags[i] != 0 {
+            if len == LONG_MARK && slots[i].len.to_u64() == len && slots[i].lo == lo && slots[i].hi == hi {
+                marked = true
+                break
+            }
+            if probes == MAX_PROBES { return .None }
+            probes += 1
+            i = (i + 1) & (size - 1)
+        }
+        if marked { continue }
+        tags[i] = ((h >> (shift - 7)) & 0x7F).to_u8() | 0x80
+        slots[i] = PieceSlot { lo, hi, len: len.to_u32(), id }
+    }
+    let long = table_from_sorted(move long_entries)
     .Some(PieceTable { tags, slots, shift, long })
 }
 

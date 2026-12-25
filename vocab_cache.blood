@@ -1,19 +1,33 @@
 namespace m2v_bd
 
-// Keeps the `UnigramParts` of a big tokenizer.json in a file, so later runs skip parsing it.
+// Keeps the parsed vocab of a big Unigram or WordPiece tokenizer.json in a file,
+// so later runs skip parsing it.
 //
-// Little endian: magic, xxh64 and length of tokenizer.json, xxh64 of all that
-// follows, lengths of the two JSON parts, nodes, pieces, `lowest` bits, 256
-// histogram counts, root JSON, model JSON, `Trie.data`.
+// Little endian:
+// Common prefix (40 bytes): magic (8), xxh64(tokenizer.json) (8), file_len (8),
+// xxh64 of all that follows (8), kind (8: 0 = Unigram, 1 = WordPiece).
+//
+// Kind 0 (Unigram): root_len, model_len, added_len, nodes, pieces, lowest_bits,
+// 256 histogram counts, root JSON, model JSON, added_tokens JSON, Trie.data.
+//
+// Kind 1 (WordPiece): flags, max_word_chars, fixed_length (0=None), unk_id,
+// median_token_length, bound, added_count, vocab_count, cont_count, raw_count,
+// norm_count, then added tokens, vocab entries, cont entries, added_raw entries,
+// added_normalized entries.
 
 /// Ends in the format version: bump it when the layout or the parsing in front
 /// of it changes, else old caches would be used.
-const VOCAB_CACHE_MAGIC: str = "m2vvoc01"
+const VOCAB_CACHE_MAGIC: str = "m2vvoc02"
 
 /// Smaller tokenizer.json files load in a few ms without a cache.
 const CACHE_MIN_BYTES: u64 = 4194304
 
-const CACHE_HEADER_BYTES: u64 = 2120
+const CACHE_PREFIX_BYTES: u64 = 40
+const CACHE_KIND_UNIGRAM: u64 = 0
+const CACHE_KIND_WORDPIECE: u64 = 1
+const CACHE_UNIGRAM_META_BYTES: u64 = 2096
+const CACHE_WORDPIECE_META_BYTES: u64 = 88
+const CACHE_MAX_BYTES: u64 = 268435456
 
 /// Cached vocabs kept, the most recently used ones: about 18 MB each.
 const CACHE_MAX_FILES: u64 = 4
@@ -30,15 +44,19 @@ fn load_tokenizer(bytes: [u8], min: u64) -> Tokenizer needs { std.sys.Fs, std.sy
     let path = vocab_cache_path(key)
     if path is .Some(p) {
         // A hit needs no UTF-8 check: these bytes passed it before the file was written.
-        if vocab_cache_read(p, key, bytes.len()) is .Some(parts) {
+        if vocab_cache_read(p, key, bytes.len()) is .Some(t) {
             // Marks the file as used, for `vocab_cache_prune`.
             try { std.sys.Fs.set_times(p, .Omit, .Now)? } catch { std.sys.IoError { .. } => {} }
-            try { return cached_tokenizer(move parts)? } catch { _ => {} }
+            return t
         }
     }
     let (t, header) = load_json(bytes, if path is .Some(_) { .Some(key) } else { .None })?
-    if path is .Some(p) && header is .Some(h) && t.model is .Unigram(u) {
-        vocab_cache_write(p, h.clone(), u.trie.data)
+    if path is .Some(p) && header is .Some(h) {
+        match t.model {
+            .Unigram(u) => vocab_cache_write(p, h.clone(), u.trie.data),
+            .WordPiece(_) => vocab_cache_write(p, h.clone(), ""),
+            .Bpe(_) => {},
+        }
     }
     t
 }
@@ -57,73 +75,240 @@ fn vocab_cache_path(key: u64) -> Option<str> needs { std.sys.Env } {
     }
 }
 
+priv fn push_cache_prefix(mut out: Vec<u8>, key: u64, file_len: u64, kind: u64) {
+    for b in std.bytes.of_str(VOCAB_CACHE_MAGIC) { out.push(b) }
+    for n in [key, file_len, 0u64, kind] { out.push_u64_le(n) }
+}
+
+priv fn push_vocab_entries(mut out: Vec<u8>, entries: [VocabEntry]) {
+    for e in entries {
+        let k: [u8] = e.key
+        out.push_u32_le(e.id)
+        out.push_u32_le(k.len().to_u32())
+        for b in k { out.push(b) }
+    }
+}
+
+priv fn entries_bytes(entries: [VocabEntry]) -> u64 {
+    let total: u64 = 0
+    for e in entries { total += 8 + e.key.len() }
+    total
+}
+
 /// Everything before the trie data, the checksum still zero. `.None` for the
 /// rare vocab with overlong pieces, which the format leaves out.
 fn vocab_cache_header(parts: UnigramParts, key: u64, file_len: u64) -> Option<Vec<u8>> {
     if !parts.overflow.is_empty() { return .None }
-    let out: Vec<u8> = Vec.with_capacity(CACHE_HEADER_BYTES + parts.root.len() + parts.model.len())
-    for b in std.bytes.of_str(VOCAB_CACHE_MAGIC) { out.push(b) }
-    for n in [key, file_len, 0u64, parts.root.len(), parts.model.len(), parts.trie.nodes, parts.trie.pieces, parts.lowest.to_bits()] {
+    let out: Vec<u8> = Vec.with_capacity(
+        CACHE_PREFIX_BYTES + CACHE_UNIGRAM_META_BYTES + parts.root.len() + parts.model.len() + parts.added.len()
+    )
+    push_cache_prefix(mut out, key, file_len, CACHE_KIND_UNIGRAM)
+    for n in [
+        parts.root.len(), parts.model.len(), parts.added.len(),
+        parts.trie.nodes, parts.trie.pieces, parts.lowest.to_bits(),
+    ] {
         out.push_u64_le(n)
     }
     for n in parts.hist { out.push_u64_le(n) }
     for b in parts.root.view_of() { out.push(b) }
     for b in parts.model.view_of() { out.push(b) }
+    for b in parts.added.view_of() { out.push(b) }
     .Some(move out)
 }
 
-/// Covers the header after the checksum field, then the trie data.
-fn vocab_cache_checksum(sizes_and_hist: [u8], root: [u8], model: [u8], data: [u8]) -> u64 {
+/// Full cache blob for a WordPiece tokenizer whose `PieceTables` and `added_pieces` succeeded.
+fn word_piece_cache_blob(t: Tokenizer, key: u64, file_len: u64) -> Option<Vec<u8>> {
+    let .WordPiece(w) = t.model else { return .None }
+    if w.tables is .None || t.added_pieces is .None { return .None }
+    let size = CACHE_PREFIX_BYTES + CACHE_WORDPIECE_META_BYTES
+        + t.added.len() * 8
+        + entries_bytes(t.vocab.entries)
+        + entries_bytes(w.cont.entries)
+        + entries_bytes(t.added_raw.entries)
+        + entries_bytes(t.added_normalized.entries)
+    let out: Vec<u8> = Vec.with_capacity(size)
+    push_cache_prefix(mut out, key, file_len, CACHE_KIND_WORDPIECE)
+    let flags: u64 = (if w.bert.lowercase { 1u64 } else { 0u64 })
+        | (if w.bert.clean_text { 2u64 } else { 0u64 })
+        | (if w.bert.handle_chinese_chars { 4u64 } else { 0u64 })
+        | (if w.bert.strip_accents { 8u64 } else { 0u64 })
+    for n in [
+        flags, w.max_word_chars, w.fixed_length ?? 0, t.unk_id.to_u64(),
+        t.median_token_length, t.bound,
+        t.added.len(), t.vocab.entries.len(), w.cont.entries.len(),
+        t.added_raw.entries.len(), t.added_normalized.entries.len(),
+    ] {
+        out.push_u64_le(n)
+    }
+    for a in t.added {
+        let af: u32 = (if a.single_word { 1u32 } else { 0u32 })
+            | (if a.lstrip { 2u32 } else { 0u32 })
+            | (if a.rstrip { 4u32 } else { 0u32 })
+        out.push_u32_le(a.id)
+        out.push_u32_le(af)
+    }
+    push_vocab_entries(mut out, t.vocab.entries)
+    push_vocab_entries(mut out, w.cont.entries)
+    push_vocab_entries(mut out, t.added_raw.entries)
+    push_vocab_entries(mut out, t.added_normalized.entries)
+    .Some(move out)
+}
+
+/// Covers the bytes after the checksum field, then any trailing `data`.
+fn vocab_cache_checksum(rest: [u8], data: [u8]) -> u64 {
     let h = std.hash.Xxh64.new(0)
-    std.hash.Xxh64.update(mut h, sizes_and_hist)
-    std.hash.Xxh64.update(mut h, root)
-    std.hash.Xxh64.update(mut h, model)
+    std.hash.Xxh64.update(mut h, rest)
     std.hash.Xxh64.update(mut h, data)
     std.hash.Xxh64.finish(h)
 }
 
 /// `.None` unless the file is a whole, undamaged cache of this tokenizer.json.
-fn vocab_cache_read(path: str, key: u64, file_len: u64) -> Option<UnigramParts> needs { std.sys.Fs } {
+fn vocab_cache_read(path: str, key: u64, file_len: u64) -> Option<Tokenizer> needs { std.sys.Fs } {
     try { vocab_cache_parse(path, key, file_len)? } catch { std.sys.IoError { .. } => .None }
 }
 
-fn vocab_cache_parse(path: str, key: u64, file_len: u64) -> Option<UnigramParts> needs { std.sys.Fs } fails { std.sys.IoError } {
+fn vocab_cache_parse(path: str, key: u64, file_len: u64) -> Option<Tokenizer> needs { std.sys.Fs } fails { std.sys.IoError } {
     // Checked before opening, as opening a FIFO would block.
     let stat = std.sys.Fs.stat(path)?
-    if !(stat.kind is .File) || stat.len < CACHE_HEADER_BYTES { return .None }
+    if !(stat.kind is .File) || stat.len < CACHE_PREFIX_BYTES || stat.len > CACHE_MAX_BYTES { return .None }
     let fd = std.sys.Fs.open(path, .Read)?
     defer std.sys.Fs.close_quiet(move fd)
-    let head = std.sys.Fs.read_exact_at(fd, 0, CACHE_HEADER_BYTES)?
-    if head[0..8] != std.bytes.of_str(VOCAB_CACHE_MAGIC) || std.bytes.load_u64_le(head, 8) != key || std.bytes.load_u64_le(head, 16) != file_len { return .None }
-    let root_len = std.bytes.load_u64_le(head, 32)
-    let model_len = std.bytes.load_u64_le(head, 40)
-    let nodes = std.bytes.load_u64_le(head, 48)
-    let pieces = std.bytes.load_u64_le(head, 56)
-    // Each is bounded by the file size first, so the sum cannot overflow.
-    let size = stat.len
-    if root_len > size || model_len > size || nodes == 0 || nodes > size / 9 || pieces > size / 8 { return .None }
+    let head = std.sys.Fs.read_exact_at(fd, 0, CACHE_PREFIX_BYTES)?
+    if head[0..8] != std.bytes.of_str(VOCAB_CACHE_MAGIC)
+        || std.bytes.load_u64_le(head, 8) != key
+        || std.bytes.load_u64_le(head, 16) != file_len
+    {
+        return .None
+    }
+    let body = std.sys.Fs.read_exact_at(fd, CACHE_PREFIX_BYTES, stat.len - CACHE_PREFIX_BYTES)?
+    if vocab_cache_checksum(head[32..CACHE_PREFIX_BYTES], body) != std.bytes.load_u64_le(head, 24) {
+        return .None
+    }
+    let kind = std.bytes.load_u64_le(head, 32)
+    if kind == CACHE_KIND_UNIGRAM {
+        return unigram_cache_decode(body)
+    }
+    if kind == CACHE_KIND_WORDPIECE {
+        return word_piece_cache_decode(body)
+    }
+    .None
+}
+
+fn unigram_cache_decode(body: [u8]) -> Option<Tokenizer> {
+    if body.len() < CACHE_UNIGRAM_META_BYTES { return .None }
+    let root_len = std.bytes.load_u64_le(body, 0)
+    let model_len = std.bytes.load_u64_le(body, 8)
+    let added_len = std.bytes.load_u64_le(body, 16)
+    let nodes = std.bytes.load_u64_le(body, 24)
+    let pieces = std.bytes.load_u64_le(body, 32)
+    let lowest = std.f64.from_bits(std.bytes.load_u64_le(body, 40))
+    let size = body.len()
+    if root_len > size || model_len > size || added_len > size
+        || nodes == 0 || nodes > size / 9 || pieces > size / 8
+    {
+        return .None
+    }
     let data_len = 9 * nodes + 8 * pieces + 8
-    if CACHE_HEADER_BYTES + root_len + model_len + data_len != size { return .None }
-    let root = std.sys.Fs.read_exact_at(fd, CACHE_HEADER_BYTES, root_len)?
-    let model = std.sys.Fs.read_exact_at(fd, CACHE_HEADER_BYTES + root_len, model_len)?
-    let data = std.sys.Fs.read_exact_at(fd, CACHE_HEADER_BYTES + root_len + model_len, data_len)?
-    if vocab_cache_checksum(head[32..CACHE_HEADER_BYTES], root, model, data) != std.bytes.load_u64_le(head, 24) { return .None }
+    if CACHE_UNIGRAM_META_BYTES + root_len + model_len + added_len + data_len != size { return .None }
     let hist: [u64; 256] = [0; 256]
-    for i in 0..256 { hist[i] = std.bytes.load_u64_le(head, 72 + 8 * i) }
-    .Some(UnigramParts {
-        root: std.bytes.Bytes.from_vec(move root),
-        model: std.bytes.Bytes.from_vec(move model),
-        lowest: std.f64.from_bits(std.bytes.load_u64_le(head, 64)),
+    for i in 0..256 { hist[i] = std.bytes.load_u64_le(body, 48 + 8 * i) }
+    let at = CACHE_UNIGRAM_META_BYTES
+    let root = std.bytes.Bytes.from_vec(body[at..at + root_len].to_vec())
+    at += root_len
+    let model = std.bytes.Bytes.from_vec(body[at..at + model_len].to_vec())
+    at += model_len
+    let added = std.bytes.Bytes.from_vec(body[at..at + added_len].to_vec())
+    at += added_len
+    let data = body[at..at + data_len].to_vec()
+    let parts = UnigramParts {
+        root,
+        model,
+        added,
+        lowest,
         hist,
         overflow: [],
         trie: trie_from_data(nodes, pieces, move data),
+    }
+    try { .Some(cached_tokenizer(move parts)?) } catch { _ => .None }
+}
+
+fn word_piece_cache_decode(body: [u8]) -> Option<Tokenizer> {
+    if body.len() < CACHE_WORDPIECE_META_BYTES { return .None }
+    let flags = std.bytes.load_u64_le(body, 0)
+    let max_word_chars = std.bytes.load_u64_le(body, 8)
+    let fixed_raw = std.bytes.load_u64_le(body, 16)
+    let unk_u64 = std.bytes.load_u64_le(body, 24)
+    let median_token_length = std.bytes.load_u64_le(body, 32)
+    let bound = std.bytes.load_u64_le(body, 40)
+    let added_count = std.bytes.load_u64_le(body, 48)
+    let vocab_count = std.bytes.load_u64_le(body, 56)
+    let cont_count = std.bytes.load_u64_le(body, 64)
+    let raw_count = std.bytes.load_u64_le(body, 72)
+    let norm_count = std.bytes.load_u64_le(body, 80)
+
+    let max_items = body.len() / 8
+    if (flags >> 4) != 0 || unk_u64 > std.u32.MAX.to_u64()
+        || added_count > max_items || vocab_count > max_items
+        || cont_count > max_items || raw_count > max_items || norm_count > max_items
+    {
+        return .None
+    }
+
+    let pos = CACHE_WORDPIECE_META_BYTES
+    if added_count * 8 > body.len() - pos { return .None }
+    let added: Vec<AddedToken> = Vec.with_capacity(added_count)
+    for _ in 0..added_count {
+        let id = std.bytes.load_u32_le(body, pos)
+        let af = std.bytes.load_u32_le(body, pos + 4)
+        pos += 8
+        if (af >> 3) != 0 { return .None }
+        added.push(AddedToken {
+            id,
+            single_word: (af & 1) != 0,
+            lstrip: (af & 2) != 0,
+            rstrip: (af & 4) != 0,
+        })
+    }
+
+    let .Some(first) = piece_table_from_sorted_bytes(body, mut pos, vocab_count) else { return .None }
+    let .Some(cont_table) = piece_table_from_sorted_bytes(body, mut pos, cont_count) else { return .None }
+    let .Some(added_raw) = table_from_sorted_bytes(body, mut pos, raw_count) else { return .None }
+    let .Some(added_normalized) = table_from_sorted_bytes(body, mut pos, norm_count) else { return .None }
+    if pos != body.len() { return .None }
+
+    let .Some(added_pieces) = piece_table(added_raw) else { return .None }
+    let bert = BertFlags {
+        lowercase: (flags & 1) != 0,
+        clean_text: (flags & 2) != 0,
+        handle_chinese_chars: (flags & 4) != 0,
+        strip_accents: (flags & 8) != 0,
+        classes: char_classes(),
+    }
+    let fixed_length: Option<u64> = if fixed_raw == 0 { .None } else { .Some(fixed_raw) }
+    let wp = WordPiece {
+        bert,
+        cont: table_new([]),
+        max_word_chars,
+        fixed_length,
+        tables: .Some(PieceTables { first, cont: cont_table }),
+    }
+    .Some(Tokenizer {
+        vocab: table_new([]),
+        added,
+        added_raw,
+        added_pieces: .Some(added_pieces),
+        added_normalized,
+        unk_id: unk_u64.to_u32(),
+        median_token_length,
+        bound,
+        model: .WordPiece(wp),
     })
 }
 
 /// Errors are ignored. No sync: the checksum catches a torn file.
 /// Removes old cache files after a successful write.
 fn vocab_cache_write(path: str, move header: Vec<u8>, data: [u8]) needs { std.sys.Fs } {
-    header.put_u64_le(24, vocab_cache_checksum(header[32..header.len()], "", "", data))
+    header.put_u64_le(24, vocab_cache_checksum(header[32..header.len()], data))
     try {
         if std.path.parent_view_in(std.path.host_flavor(), path) is .Some(parent) {
             std.sys.Fs.make_dir_all(parent.clone())?
@@ -131,7 +316,7 @@ fn vocab_cache_write(path: str, move header: Vec<u8>, data: [u8]) needs { std.sy
         let file = std.sys.AtomicFile.create(path, 0o600)?
         try {
             std.sys.AtomicFile.write_all(file, header)?
-            std.sys.AtomicFile.write_all(file, data)?
+            if !data.is_empty() { std.sys.AtomicFile.write_all(file, data)? }
         } catch {
             e => {
                 std.sys.AtomicFile.abort(move file)

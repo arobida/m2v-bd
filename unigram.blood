@@ -282,10 +282,12 @@ fn byte_piece_ids(lookup: str -> Option<u32>) -> Vec<Option<u32>> {
 
 /// What the slow loading steps make of a Unigram `tokenizer.json`; the vocab cache stores it.
 struct UnigramParts {
-    /// The JSON without `model`.
+    /// The JSON without `model` and `added_tokens`.
     root: std.bytes.Bytes
     /// `model` without `vocab` and `merges`.
     model: std.bytes.Bytes
+    /// `added_tokens` array JSON, or empty when absent.
+    added: std.bytes.Bytes
     lowest: f64
     /// `length_histogram` of the pieces, each counted once.
     hist: [u64; 256]
@@ -293,7 +295,7 @@ struct UnigramParts {
     trie: Trie
 }
 
-fn unigram_parts(move root: std.bytes.Bytes, move model: std.bytes.Bytes, vocab_json: [u8]) -> UnigramParts fails { std.json.Bad, BadTokenizer, std.Malformed } {
+fn unigram_parts(move root: std.bytes.Bytes, move model: std.bytes.Bytes, move added: std.bytes.Bytes, vocab_json: [u8]) -> UnigramParts fails { std.json.Bad, BadTokenizer, std.Malformed } {
     let (entries, scores) = unigram_vocab(vocab_json)?
     if scores.is_empty() { fail malformed("empty vocab") }
     let lowest = scores[0]
@@ -301,12 +303,12 @@ fn unigram_parts(move root: std.bytes.Bytes, move model: std.bytes.Bytes, vocab_
     let vocab = table_new(move entries)
     let trie = trie_new(vocab, scores)?
     let (hist, overflow) = length_histogram(vocab)
-    UnigramParts { root, model, lowest, hist, overflow: move overflow, trie }
+    UnigramParts { root, model, added, lowest, hist, overflow: move overflow, trie }
 }
 
 /// Shared by parsed and cached parts; `pipeline` is that of `parts.root`.
 fn unigram_tokenizer(move parts: UnigramParts, move pipeline: Pipeline) -> Tokenizer fails { std.json.Bad, BadTokenizer } {
-    let UnigramParts { root, model: model_bytes, lowest, hist, overflow, trie } = move parts
+    let UnigramParts { root, model: model_bytes, added, lowest, hist, overflow, trie } = move parts
     let model = std.json.Cursor.new(model_bytes)
     // Ids are list positions, so this counts repeated pieces too.
     let bound = trie.pieces
@@ -323,7 +325,8 @@ fn unigram_tokenizer(move parts: UnigramParts, move pipeline: Pipeline) -> Token
     let byte_ids: Option<Vec<Option<u32>>> = if byte_fallback { .Some(byte_piece_ids { piece => trie_get(trie, piece) }) } else { .None }
     // A Unigram model looks its pieces up in the trie, so it needs no table.
     let unigram: Model = .Unigram(Unigram { pipeline, unk_score: lowest - 10.0, byte_ids, trie })
-    finish_tokenizer(std.json.Cursor.new(root), table_new([]), unk_id, move unigram, hist, move overflow, bound, bound)?
+    let added_json: Option<[u8]> = if added.is_empty() { .None } else { .Some(added.view_of()) }
+    finish_tokenizer(added_json, table_new([]), unk_id, move unigram, hist, move overflow, bound, bound)?
 }
 
 /// The best known way to reach a byte position.

@@ -99,16 +99,43 @@ fn table_new(move entries: Vec<VocabEntry>) -> VocabTable {
         out.push(move e)
         prefixes.push(k.prefix)
     }
-    let starts: Vec<u64> = Vec.filled(257, out.len())
+    table_from_sorted_with_prefixes(move out, move prefixes)
+}
+
+/// Builds a `VocabTable` from entries already sorted by key bytes and deduplicated.
+fn table_from_sorted(move entries: Vec<VocabEntry>) -> VocabTable {
+    let prefixes: Vec<u64> = Vec.with_capacity(entries.len())
+    for e in entries { prefixes.push(key_prefix(e.key)) }
+    table_from_sorted_with_prefixes(move entries, move prefixes)
+}
+
+fn table_from_sorted_with_prefixes(move entries: Vec<VocabEntry>, move prefixes: Vec<u64>) -> VocabTable {
+    let starts: Vec<u64> = Vec.filled(257, entries.len())
     let next: u64 = 0
-    for i in 0..out.len() {
-        if out[i].key.is_empty() { continue }
-        while next <= out[i].key.byte(0).to_u64() {
+    for i in 0..entries.len() {
+        if entries[i].key.is_empty() { continue }
+        while next <= entries[i].key.byte(0).to_u64() {
             starts[next] = i
             next += 1
         }
     }
-    VocabTable { entries: out, prefixes, starts }
+    VocabTable { entries, prefixes, starts }
+}
+
+/// Reads `count` sorted `(id: u32, len: u32, key_bytes)` entries from `buf` at `pos`.
+fn table_from_sorted_bytes(buf: [u8], mut pos: u64, count: u64) -> Option<VocabTable> {
+    let entries: Vec<VocabEntry> = Vec.with_capacity(count)
+    for _ in 0..count {
+        if 8 > buf.len() - pos { return .None }
+        let id = std.bytes.load_u32_le(buf, pos)
+        let klen = std.bytes.load_u32_le(buf, pos + 4).to_u64()
+        pos += 8
+        if klen > buf.len() - pos { return .None }
+        let key = try { std.text.from_utf8_slice(buf[pos..pos + klen])? } catch { std.Malformed { .. } => return .None }
+        pos += klen
+        entries.push(VocabEntry { key, id })
+    }
+    .Some(table_from_sorted(move entries))
 }
 
 /// The first 8 bytes, zero-padded, as a number that sorts like the bytes.
@@ -238,18 +265,26 @@ fn json_field(object: std.json.Cursor, key: str) -> Option<std.json.Cursor> fail
     object.get_field(key)?
 }
 
+/// Where a big field in `json_split` lives, or why it is not a range.
+@derive(Copy)
+enum JsonBig {
+    Absent,
+    Null,
+    Range(u64, u64),
+}
+
 /// An object cut in one validating pass, as walking past a huge value for every small field is slow.
 struct JsonSplit {
     /// The object without its big fields.
     small: std.bytes.Bytes
     /// Where the value of each big field is, unless absent or null.
-    big: Vec<Option<(u64, u64)>>
+    big: Vec<JsonBig>
 }
 
 fn json_split(object: [u8], big: [str]) -> JsonSplit fails { std.json.Bad, BadTokenizer } {
     let small = std.bytes.Bytes.new()
     small.push_byte('{')
-    let ranges: Vec<Option<(u64, u64)>> = Vec.filled(big.len(), .None)
+    let ranges: Vec<JsonBig> = Vec.filled(big.len(), .Absent)
     let seen: Vec<bool> = Vec.filled(big.len(), false)
     let c = std.json.Cursor.new(object)
     while true {
@@ -275,7 +310,7 @@ fn json_split(object: [u8], big: [str]) -> JsonSplit fails { std.json.Bad, BadTo
         if which is .Some(i) {
             if seen[i] { fail malformed("duplicate field `${big[i]}`") }
             seen[i] = true
-            if !absent { ranges[i] = .Some((c.offset() - size, c.offset())) }
+            ranges[i] = if absent { .Null } else { .Range(c.offset() - size, c.offset()) }
         }
     }
     if !c.at_end() { fail malformed("trailing data") }
@@ -285,8 +320,17 @@ fn json_split(object: [u8], big: [str]) -> JsonSplit fails { std.json.Bad, BadTo
 
 /// The bytes of big field `i`, called `key`.
 fn JsonSplit.required(s: JsonSplit, object: [u8], i: u64, key: str) -> [u8] from { object } fails { BadTokenizer } {
-    let .Some((from, to)) = s.big[i] else { fail unsupported("missing `${key}`") }
+    let .Range(from, to) = s.big[i] else { fail unsupported("missing `${key}`") }
     object[from..to]
+}
+
+/// The bytes of big field `i`, or `.None` if absent; fails `malformed` if `null`.
+fn JsonSplit.optional_non_null(s: JsonSplit, object: [u8], i: u64, key: str) -> Option<[u8]> from { object } fails { BadTokenizer } {
+    match s.big[i] {
+        .Absent => .None,
+        .Null => fail malformed("`${key}` is null"),
+        .Range(from, to) => .Some(object[from..to]),
+    }
 }
 
 fn json_len(list: std.json.Cursor) -> u64 fails { std.json.Bad } {
@@ -365,14 +409,16 @@ priv fn kth_length(hist: [u64; 256], overflow: [u64], k: u64) -> u64 {
 
 /// The tokenizer and, for a Unigram model given the `cache_key` of `bytes`, its cache header.
 fn parse_tokenizer(bytes: [u8], cache_key: Option<u64>) -> (Tokenizer, Option<Vec<u8>>) fails { std.json.Bad, BadTokenizer, std.Malformed } {
-    let file = json_split(bytes, ["model"])?
+    let file = json_split(bytes, ["model", "added_tokens"])?
     let model_bytes = file.required(bytes, 0, "model")?
+    let added_json = file.optional_non_null(bytes, 1, "added_tokens")?
     let fields = json_split(model_bytes, ["vocab", "merges"])?
     let model_type = json_required(std.json.Cursor.new(fields.small), "type")?.as_str()?
     if model_type == "Unigram" {
         let vocab_json = fields.required(model_bytes, 0, "vocab")?
         let pipeline = parse_pipeline(std.json.Cursor.new(file.small))?
-        let parts = unigram_parts(file.small.clone(), fields.small.clone(), vocab_json)?
+        let added = if added_json is .Some(a) { std.bytes.Bytes.from_vec(a.to_vec()) } else { std.bytes.Bytes.new() }
+        let parts = unigram_parts(file.small.clone(), fields.small.clone(), move added, vocab_json)?
         let header: Option<Vec<u8>> = if cache_key is .Some(key) { vocab_cache_header(parts, key, bytes.len()) } else { .None }
         return (unigram_tokenizer(move parts, move pipeline)?, header)
     }
@@ -389,7 +435,22 @@ fn parse_tokenizer(bytes: [u8], cache_key: Option<u64>) -> (Tokenizer, Option<Ve
     let bound: u64 = 0
     for e in vocab.entries { bound = std.num.max(bound, e.id.to_u64() + 1) }
     let vocab_size = vocab.entries.len()
-    (finish_tokenizer(root, move vocab, unk_id, move model, hist, move overflow, vocab_size, bound)?, .None)
+    let t = finish_tokenizer(added_json, move vocab, unk_id, move model, hist, move overflow, vocab_size, bound)?
+    let cache_blob: Option<Vec<u8>> = if cache_key is .Some(key) { word_piece_cache_blob(t, key, bytes.len()) } else { .None }
+    match move t.model {
+        .WordPiece(wp) if wp.tables is .Some(_) => {
+            t.vocab = table_new([])
+            t.model = .WordPiece(WordPiece {
+                bert: wp.bert,
+                cont: table_new([]),
+                max_word_chars: wp.max_word_chars,
+                fixed_length: wp.fixed_length,
+                tables: wp.tables,
+            })
+        },
+        other => { t.model = other },
+    }
+    (t, cache_blob)
 }
 
 /// How many entries have each length below 256 characters, and the longer lengths.
@@ -403,9 +464,61 @@ fn length_histogram(vocab: VocabTable) -> ([u64; 256], Vec<u64>) {
     (hist, move overflow)
 }
 
+/// Parses one `added_tokens` entry in a single pass over its fields.
+fn parse_added_item(item: std.json.Cursor) -> (str, bool, bool, bool, bool, bool) fails { std.json.Bad, BadTokenizer } {
+    let c = item
+    let content: Option<str> = .None
+    let single_word: Option<bool> = .None
+    let lstrip: Option<bool> = .None
+    let rstrip: Option<bool> = .None
+    let normalized: Option<bool> = .None
+    let special: Option<bool> = .None
+    let seen_content = false
+    let seen_single_word = false
+    let seen_lstrip = false
+    let seen_rstrip = false
+    let seen_normalized = false
+    let seen_special = false
+    while c.next_field()? is .Some(f) {
+        if f.key_eq("content") {
+            if seen_content { fail malformed("duplicate field `content`") }
+            seen_content = true
+            if f.value.kind()? != .Null { content = .Some(f.value.as_str()?) }
+        } else if f.key_eq("single_word") {
+            if seen_single_word { fail malformed("duplicate field `single_word`") }
+            seen_single_word = true
+            if f.value.kind()? != .Null { single_word = .Some(f.value.as_bool()?) }
+        } else if f.key_eq("lstrip") {
+            if seen_lstrip { fail malformed("duplicate field `lstrip`") }
+            seen_lstrip = true
+            if f.value.kind()? != .Null { lstrip = .Some(f.value.as_bool()?) }
+        } else if f.key_eq("rstrip") {
+            if seen_rstrip { fail malformed("duplicate field `rstrip`") }
+            seen_rstrip = true
+            if f.value.kind()? != .Null { rstrip = .Some(f.value.as_bool()?) }
+        } else if f.key_eq("normalized") {
+            if seen_normalized { fail malformed("duplicate field `normalized`") }
+            seen_normalized = true
+            if f.value.kind()? != .Null { normalized = .Some(f.value.as_bool()?) }
+        } else if f.key_eq("special") {
+            if seen_special { fail malformed("duplicate field `special`") }
+            seen_special = true
+            if f.value.kind()? != .Null { special = .Some(f.value.as_bool()?) }
+        } else {
+            let _ = f.value.raw()?
+        }
+    }
+    let .Some(key) = content else { fail unsupported("missing `content`") }
+    let .Some(sw) = single_word else { fail unsupported("missing `single_word`") }
+    let .Some(ls) = lstrip else { fail unsupported("missing `lstrip`") }
+    let .Some(rs) = rstrip else { fail unsupported("missing `rstrip`") }
+    let .Some(norm) = normalized else { fail unsupported("missing `normalized`") }
+    (key, sw, ls, rs, norm, special ?? false)
+}
+
 /// Adds the added tokens and the median length to a parsed model.
 fn finish_tokenizer(
-    root: std.json.Cursor,
+    added_json: Option<[u8]>,
     move vocab: VocabTable,
     unk_id: u32,
     move model: Model,
@@ -428,15 +541,10 @@ fn finish_tokenizer(
     let special_entries: Vec<VocabEntry> = []
     let normalized_entries: Vec<VocabEntry> = []
     let max_added: Option<u64> = .None
-    if json_field(root, "added_tokens")? is .Some(list) {
-        let items = list
+    if added_json is .Some(bytes) {
+        let items = std.json.Cursor.new(bytes)
         while items.next_elem()? is .Some(item) {
-            let key = json_required(item, "content")?.as_str()?
-            let single_word = json_required(item, "single_word")?.as_bool()?
-            let lstrip = json_required(item, "lstrip")?.as_bool()?
-            let rstrip = json_required(item, "rstrip")?.as_bool()?
-            let normalized = json_required(item, "normalized")?.as_bool()?
-            let special = if json_opt(item, "special")? is .Some(c) { c.as_bool()? } else { false }
+            let (key, single_word, lstrip, rstrip, normalized, special) = parse_added_item(item)?
             if key.is_empty() { fail unsupported("empty added token") }
             let id = vocab_size
             let found = if model is .Unigram(u) { trie_get(u.trie, key) } else { table_get(vocab, key) }

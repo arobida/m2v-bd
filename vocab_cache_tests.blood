@@ -72,7 +72,7 @@ test "a damaged cache file is ignored" {
     }
 }
 
-test "an unusable cache directory still loads, and only Unigram files are cached" {
+test "an unusable cache directory still loads, and BPE or invalid files are not cached" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("m2v")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -85,7 +85,6 @@ test "an unusable cache directory still loads, and only Unigram files are cached
             assert cached_fingerprint(json)? == fingerprint(Tokenizer.from_json(json)?)
 
             std.sys.Env.Test.set("XDG_CACHE_HOME", root)
-            let _ = load_tokenizer(std.bytes.of_str(MD_TOK), 0)?
             let bpe = r#"{"model":{"merges":["a b"],"vocab":{"a":1,"b":2,"ab":4},"type":"BPE"},"added_tokens":[]}"#
             let _ = load_tokenizer(std.bytes.of_str(bpe), 0)?
             for bad in ["{}", "not json"] {
@@ -148,6 +147,74 @@ test "only the most recently used cache files are kept" {
     }
 }
 
+fn wp_cache_fixture(extra_word: str) -> Vec<u8> {
+    let vocab = r###"{"[UNK]":0,"hello":1,"world":2,"##ld":3,"supercalifragilistic":4,"##expialidociouslong":5,"[CLS]":6,"a":7,"##b":8,"!":9}"###
+    let added = r#"[{"content":"[CLS]","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true},{"content":"<sw>","single_word":true,"lstrip":true,"rstrip":true,"normalized":false},{"content":"NORM","single_word":false,"lstrip":false,"rstrip":false,"normalized":true}]"#
+    let pre = r#"{"type":"Sequence","pretokenizers":[{"type":"BertPreTokenizer"},{"type":"FixedLength","length":24}]}"#
+    let norm = r#"{"type":"BertNormalizer","clean_text":true,"handle_chinese_chars":true,"strip_accents":null,"lowercase":true}"#
+    let s = "{\"added_tokens\":$added,\"normalizer\":$norm,\"pre_tokenizer\":$pre,\"model\":{\"type\":\"WordPiece\",\"unk_token\":\"[UNK]\",\"continuing_subword_prefix\":\"##\",\"max_input_chars_per_word\":100,\"vocab\":${vocab.replace("\"!\":9", "\"!\":9,\"$extra_word\":10")}}}"
+    std.bytes.of_str(s)
+}
+
+fn wp_fingerprint(t: Tokenizer) -> str {
+    let out = "${t.median_token_length} ${t.bound}"
+    for text in ["hello world!", "[CLS] a <sw> b", "a<sw>b norm", "supercalifragilisticexpialidociouslong", "cat dog", ""] {
+        let ids: Vec<u32> = []
+        encode(t, text, std.u64.MAX, mut ids)
+        out.push(" $ids")
+    }
+    out
+}
+
+test "a WordPiece cache hit equals a parse, and a changed file is parsed again" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("m2v")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("XDG_CACHE_HOME", root)
+            let json = wp_cache_fixture("cat")
+            let want = wp_fingerprint(Tokenizer.from_json(json)?)
+            assert wp_fingerprint(load_tokenizer(json, 0)?) == want
+            let path = cache_file(json)
+            assert vocab_cache_read(path, std.hash.xxh64(json, 0), json.len()) is .Some(_)
+            assert wp_fingerprint(load_tokenizer(json, 0)?) == want
+
+            let other = wp_cache_fixture("dog")
+            assert other.len() == json.len()
+            let other_want = wp_fingerprint(Tokenizer.from_json(other)?)
+            assert other_want != want
+            std.sys.Fs.write_atomic(cache_file(other), std.sys.Fs.read(path)?)?
+            assert wp_fingerprint(load_tokenizer(other, 0)?) == other_want
+        }
+    }
+}
+
+test "a damaged WordPiece cache file is ignored" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("m2v")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("XDG_CACHE_HOME", root)
+            let json = wp_cache_fixture("cat")
+            let want = wp_fingerprint(load_tokenizer(json, 0)?)
+            let path = cache_file(json)
+            let good = std.sys.Fs.read(path)?
+            for len in 0..good.len() {
+                std.sys.Fs.write_atomic(path, good[0..len])?
+                assert wp_fingerprint(load_tokenizer(json, 0)?) == want
+            }
+            for at in 0..good.len() {
+                let bad = good.clone()
+                bad[at] = bad[at] ^ 0xFF
+                std.sys.Fs.write_atomic(path, bad)?
+                assert wp_fingerprint(load_tokenizer(json, 0)?) == want
+            }
+        }
+    }
+}
+
 // If this fails, cache files changed: bump `VOCAB_CACHE_MAGIC`, then update the hash.
 test "the cache format matches its version" {
     provide { std.sys.Host } {
@@ -158,8 +225,11 @@ test "the cache format matches its version" {
             std.sys.Env.Test.set("XDG_CACHE_HOME", root)
             let json = cache_fixture("-1")
             let _ = cached_fingerprint(json)?
-            let hash = std.text.fmt_hex_u64(std.hash.xxh64(std.sys.Fs.read(cache_file(json))?, 0), 16)
-            assert "$VOCAB_CACHE_MAGIC $hash" == "m2vvoc01 8c56e5b15ff6bdf2"
+            let u_hash = std.text.fmt_hex_u64(std.hash.xxh64(std.sys.Fs.read(cache_file(json))?, 0), 16)
+            let wp = wp_cache_fixture("cat")
+            let _ = load_tokenizer(wp, 0)?
+            let w_hash = std.text.fmt_hex_u64(std.hash.xxh64(std.sys.Fs.read(cache_file(wp))?, 0), 16)
+            assert "$VOCAB_CACHE_MAGIC $u_hash $w_hash" == "m2vvoc02 3a6f50fa8af46712 ebc4200a6008b2a2"
         }
     }
 }
