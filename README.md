@@ -4,7 +4,7 @@
 
 ```sh
 blood build
-./m2v_bd encode-single "hello world" minishlab/potion-base-2M
+./m2v_bd encode-single "parse command line arguments" minishlab/blink-code-16M
 ./m2v_bd encode texts.txt ./my-model --output embeddings.json
 ```
 

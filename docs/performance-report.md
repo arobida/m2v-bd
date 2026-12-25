@@ -203,6 +203,7 @@ Callers who can use one buffer should use `encode_batch`, which avoids the probl
 - **F16 weights.** In the command-line build `f16x8.to_f32` was a call per 8 columns; `widen_half` in [`model.blood`](../model.blood) is always inlined, which cut the CPU cycles of the code run to about a third.
 - **Writes.** `write_json` joins chunks into writes of about 1 MB. Overlapping writes with encoding gained nothing without the joining, and parallel `pwrite` was slower.
 - **Open question.** Multilingual `queries batch` and `docs single` encoding measured about 10% slower in two runs, possibly from the flat trie; the other four modes did not.
+- **`blink-code-16M`.** Measured since [2026-12-25 02:43](benchmarks/2026-12-25-024302/report.md). Encoding 4k code documents to JSON takes 50.9 ms, against 117.1 in Rust. Encoding alone, the F32 model is 4–21% slower than Rust in five of six modes, most in `queries batch`; the int8 model is faster in all six.
 
 ---
 

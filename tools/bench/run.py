@@ -15,6 +15,7 @@ CLI = [
     ("100k queries to JSON, 2M", "potion-base-2M", "english-queries-batch"),
     ("4k documents to JSON, 8M", "potion-base-8M", "english-docs-batch"),
     ("4k code documents to JSON, code-16M-v2", "potion-code-16M-v2", "code-docs-batch"),
+    ("4k code documents to JSON, blink-code-16M", "blink-code-16M", "code-docs-batch"),
 ]
 # model, kind, corpus, passes per process
 ENCODE = [
@@ -23,6 +24,8 @@ ENCODE = [
     ("potion-base-32M", "dense", "english", 7),
     ("blink-8M-int8", "dense", "english", 7),
     ("potion-code-16M-v2", "dense", "code", 2),
+    ("blink-code-16M", "dense", "code", 2),
+    ("blink-code-16M-int8", "dense", "code", 2),
     ("potion-multilingual-128M", "dense", "multi", 2),
     ("shimmer", "query", "english", 7),
     ("shimmer", "document", "english", 7),
