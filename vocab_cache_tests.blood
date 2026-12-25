@@ -1,0 +1,97 @@
+namespace m2v_bd
+
+fn cache_fixture(b_score: str) -> Vec<u8> {
+    let json = std.text.from_utf8_lossy(unigram_json(STEPS, META, "\"unk_id\":0,\"byte_fallback\":false,\"vocab\":[[\"<unk>\",0],[\"▁\",-2],[\"a\",-1],[\"b\",$b_score],[\"ab\",-2],[\"▁a\",-1.5],[\"a\",-1]]"))
+    let added = r#""added_tokens":[{"content":"<x>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}]"#
+    std.slice.to_vec(std.bytes.of_str(json.replace(r#""added_tokens":[]"#, added)))
+}
+
+fn fingerprint(t: Tokenizer) -> str {
+    let out = "${t.median_token_length} ${t.bound}"
+    for text in ["ab a", "a<x>b zz", "", "▁ab!b"] { let ids: Vec<u32> = []
+        encode(t, text, std.u64.MAX, mut ids)
+        out.push(" $ids") }
+    out
+}
+
+fn cached_fingerprint(json: [u8]) -> str needs { std.sys.Fs, std.sys.Env } fails { BadTokenizer } {
+    fingerprint(load_tokenizer(json, 0)?)
+}
+
+fn cache_file(json: [u8]) -> str needs { std.sys.Env } {
+    vocab_cache_path(std.hash.xxh64(json, 0)) ?? ""
+}
+
+test "a cache hit equals a parse, and a changed file is parsed again" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("m2v")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("XDG_CACHE_HOME", root)
+            let json = cache_fixture("-1")
+            let want = fingerprint(Tokenizer.from_json(json)?)
+            assert cached_fingerprint(json)? == want
+            let path = cache_file(json)
+            assert vocab_cache_read(path, std.hash.xxh64(json, 0), json.len()) is .Some(_)
+            assert cached_fingerprint(json)? == want
+
+            // Same length, different scores.
+            let other = cache_fixture("-9")
+            assert other.len() == json.len()
+            let other_want = fingerprint(Tokenizer.from_json(other)?)
+            assert other_want != want
+            std.sys.Fs.write_atomic(cache_file(other), std.sys.Fs.read(path)?)?
+            assert cached_fingerprint(other)? == other_want
+        }
+    }
+}
+
+test "a damaged cache file is ignored" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("m2v")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("XDG_CACHE_HOME", root)
+            let json = cache_fixture("-1")
+            let want = cached_fingerprint(json)?
+            let path = cache_file(json)
+            let good = std.sys.Fs.read(path)?
+            for len in 0..good.len() {
+                std.sys.Fs.write_atomic(path, good[0..len])?
+                assert cached_fingerprint(json)? == want
+            }
+            for at in 0..good.len() {
+                let bad = good.clone()
+                bad[at] = bad[at] ^ 0xFF
+                std.sys.Fs.write_atomic(path, bad)?
+                assert cached_fingerprint(json)? == want
+            }
+        }
+    }
+}
+
+test "an unusable cache directory still loads, and only Unigram files are cached" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("m2v")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let blocked = tmp.join("blocked")?
+        std.sys.write_text(blocked, "x")?
+        provide { std.sys.Env.Test } {
+            let json = cache_fixture("-1")
+            std.sys.Env.Test.set("XDG_CACHE_HOME", blocked)
+            assert cached_fingerprint(json)? == fingerprint(Tokenizer.from_json(json)?)
+
+            std.sys.Env.Test.set("XDG_CACHE_HOME", root)
+            let _ = load_tokenizer(std.bytes.of_str(MD_TOK), 0)?
+            let bpe = r#"{"model":{"merges":["a b"],"vocab":{"a":1,"b":2,"ab":4},"type":"BPE"},"added_tokens":[]}"#
+            let _ = load_tokenizer(std.bytes.of_str(bpe), 0)?
+            for bad in ["{}", "not json"] {
+                assert (try load_tokenizer(std.bytes.of_str(bad), 0)).is_err()
+            }
+            assert !std.sys.Fs.exists(std.path.join(root, "m2v-bd/vocab"))?
+        }
+    }
+}

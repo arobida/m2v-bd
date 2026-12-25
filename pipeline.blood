@@ -336,11 +336,11 @@ fn byte_char(b: u8) -> u32 {
     c
 }
 
-fn has_all_bytes(pieces: VocabTable) -> bool {
+fn has_all_bytes(pieces: Trie) -> bool {
     for b in 0..256 {
         let piece = ""
         piece.push_scalar(byte_char(b.to_u8()))
-        if table_get(pieces, piece) is .None { return false }
+        if trie_get(pieces, piece) is .None { return false }
     }
     true
 }

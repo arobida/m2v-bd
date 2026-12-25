@@ -361,34 +361,63 @@ priv fn kth_length(hist: [u64; 256], overflow: [u64], k: u64) -> u64 {
     overflow[k - seen]
 }
 
-fn parse_tokenizer(bytes: [u8]) -> Tokenizer fails { std.json.Bad, BadTokenizer, std.Malformed } {
+/// The tokenizer and, for a Unigram model given the `cache_key` of `bytes`, its cache header.
+fn parse_tokenizer(bytes: [u8], cache_key: Option<u64>) -> (Tokenizer, Option<Vec<u8>>) fails { std.json.Bad, BadTokenizer, std.Malformed } {
     let file = json_split(bytes, ["model"])?
-    let root = std.json.Cursor.new(file.small)
     let model_bytes = file.required(bytes, 0, "model")?
     let fields = json_split(model_bytes, ["vocab", "merges"])?
+    let model_type = json_required(std.json.Cursor.new(fields.small), "type")?.as_str()?
+    if model_type == "Unigram" {
+        let vocab_json = fields.required(model_bytes, 0, "vocab")?
+        let pipeline = parse_pipeline(std.json.Cursor.new(file.small))?
+        let parts = unigram_parts(file.small.clone(), fields.small.clone(), vocab_json)?
+        let header: Option<Vec<u8>> = if cache_key is .Some(key) { vocab_cache_header(parts, key, bytes.len()) } else { .None }
+        return (unigram_tokenizer(move parts, move pipeline)?, header)
+    }
+    let root = std.json.Cursor.new(file.small)
     let model_json = std.json.Cursor.new(fields.small)
-    let model_type = json_required(model_json, "type")?.as_str()?
-    let (vocab, unk_id, model) = if model_type == "Unigram" {
-        parse_unigram(root, model_json, fields.required(model_bytes, 0, "vocab")?)?
-    } else if model_type == "WordPiece" {
+    let (vocab, unk_id, model) = if model_type == "WordPiece" {
         parse_word_piece(root, model_json, fields.required(model_bytes, 0, "vocab")?)?
     } else if model_type == "BPE" {
         parse_bpe(root, model_json, fields.required(model_bytes, 0, "vocab")?, fields.required(model_bytes, 1, "merges")?)?
     } else {
         fail unsupported("model is not WordPiece, Unigram or BPE")
     }
+    let (hist, overflow) = length_histogram(vocab)
+    let bound: u64 = 0
+    for e in vocab.entries { bound = std.num.max(bound, e.id.to_u64() + 1) }
+    let vocab_size = vocab.entries.len()
+    (finish_tokenizer(root, move vocab, unk_id, move model, hist, move overflow, vocab_size, bound)?, .None)
+}
+
+/// How many entries have each length below 256 characters, and the longer lengths.
+fn length_histogram(vocab: VocabTable) -> ([u64; 256], Vec<u64>) {
     let hist: [u64; 256] = [0; 256]
     let overflow: Vec<u64> = []
-    let total_lengths: u64 = 0
-    let bound: u64 = 0
     for e in vocab.entries {
         let len = e.key.char_count()
         if len < 256 { hist[len] += 1 } else { overflow.push(len) }
-        total_lengths += 1
-        bound = std.num.max(bound, e.id.to_u64() + 1)
     }
-    // Unigram counts repeated pieces too: its ids are list positions.
-    let vocab_size = if model is .Unigram(_) { bound } else { vocab.entries.len() }
+    (hist, move overflow)
+}
+
+/// Adds the added tokens and the median length to a parsed model.
+fn finish_tokenizer(
+    root: std.json.Cursor,
+    move vocab: VocabTable,
+    unk_id: u32,
+    move model: Model,
+    lengths: [u64; 256],
+    move long: Vec<u64>,
+    vocab_size: u64,
+    id_bound: u64,
+) -> Tokenizer fails { std.json.Bad, BadTokenizer } {
+    // Copies, as the added tokens count too.
+    let hist: [u64; 256] = lengths
+    let overflow = move long
+    let bound = id_bound
+    let total_lengths = overflow.len()
+    for n in hist { total_lengths += n }
 
     // Added token ids follow `AddedVocabulary::add_tokens` in the tokenizers crate.
     let added: Vec<AddedToken> = []
@@ -408,7 +437,8 @@ fn parse_tokenizer(bytes: [u8]) -> Tokenizer fails { std.json.Bad, BadTokenizer,
             let special = if json_opt(item, "special")? is .Some(c) { c.as_bool()? } else { false }
             if key.is_empty() { fail unsupported("empty added token") }
             let id = vocab_size
-            if table_get(vocab, key) is .Some(known) {
+            let found = if model is .Unigram(u) { trie_get(u.trie, key) } else { table_get(vocab, key) }
+            if found is .Some(known) {
                 id = known.to_u64()
             } else {
                 if max_added is .Some(max) && (max >= vocab_size || vocab_size == 0) { id = max + 1 }
@@ -465,9 +495,15 @@ fn parse_tokenizer(bytes: [u8]) -> Tokenizer fails { std.json.Bad, BadTokenizer,
 /// Reads a `tokenizer.json`: BertNormalizer + BertPreTokenizer (+ FixedLength) +
 /// WordPiece, or normalizer steps + Metaspace + Unigram.
 pub fn Tokenizer.from_json(bytes: [u8]) -> Tokenizer fails { BadTokenizer } {
+    let (t, _) = load_json(bytes, .None)?
+    t
+}
+
+/// `parse_tokenizer` with `from_json`'s checks and errors.
+fn load_json(bytes: [u8], cache_key: Option<u64>) -> (Tokenizer, Option<Vec<u8>>) fails { BadTokenizer } {
     try {
         std.bytes.validate_utf8(bytes)?
-        parse_tokenizer(bytes)?
+        parse_tokenizer(bytes, cache_key)?
     } catch {
         BadTokenizer { message } => fail BadTokenizer { message },
         std.json.Bad { .. } => fail malformed("invalid JSON or a value of the wrong type"),

@@ -18,6 +18,7 @@ Sparse models such as `minishlab/shimmer` work too. They encode documents, or se
 ```
 
 - Hub downloads need `curl` and are cached in `~/.cache/m2v-bd` (or `$XDG_CACHE_HOME/m2v-bd`). No token is sent, so download private models yourself and pass the folder.
+- Loading a `tokenizer.json` of 4 MiB or more with a Unigram model saves the parsed vocab in `vocab/` under that cache directory (about 18 MB for the multilingual model), so later runs start much faster. It is safe to delete.
 - Supported tokenizers: WordPiece with BERT normalization, Unigram, and BPE. Unigram and BPE work with Metaspace, ByteLevel, WhitespaceSplit and Split pre-tokenizers, and with SentencePiece `Precompiled` normalizers. Added tokens work with all their flags. Anything else is refused with an error.
 - Not ported: the Rust and Python library APIs.
 - Left out on purpose: int8 quantization of a loaded model, which only makes a single run slower. Use a model published as int8, such as `minishlab/blink-8M-int8`.

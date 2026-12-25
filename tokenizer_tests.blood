@@ -475,7 +475,7 @@ test "unigram trie walks agree with the sorted entries" {
     let wide = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
     for i in 0..wide.len() { keys.push("\u{2581}${wide[i..i + 1]}") }
     let t = table_new([VocabEntry { key: keys[i].clone(), id: i.to_u32() } for i in 0..keys.len()])
-    let trie = trie_new(t)?
+    let trie = trie_new(t, [])?
     let probes: Vec<str> = ["abcx", "abd", "abcdefghijk", "abcdefgx", "中文字", "\u{2581}abz", "\u{2581}Zq", "\u{2581}!", "\u{2581}~", "\u{2582}a", "z", "\0"]
     for k in keys { probes.push(k.clone()) }
     for s in probes {
@@ -492,8 +492,18 @@ test "unigram trie walks agree with the sorted entries" {
             node = trie.child(node, s.byte(n - 1))
             assert (node != 0) == under
             if node == 0 { break }
-            assert trie.id[node] == id
+            assert trie.id_at(node) == id
         }
+    }
+}
+
+test "trie_get agrees with table_get" {
+    let probes = ["", "a", "ab", "abc", "abcd", "abd", "b", "中", "中文", "\0"]
+    // With and without the empty key; "ab" is a duplicate, whose last id wins.
+    for keys in [["ab", "abc", "ab", "中文"], ["", "ab", "ab", "b"]] {
+        let t = table_new([VocabEntry { key: keys[i].clone(), id: i.to_u32() } for i in 0..keys.len()])
+        let trie = trie_new(t, [])?
+        for s in probes { assert trie_get(trie, s) == table_get(t, s) }
     }
 }
 

@@ -183,6 +183,9 @@ priv fn batch_chunks(m: MappedEncoder, weights: [u8], texts: [view str], at: u64
     }
 }
 
+/// Chunks are joined into file writes of about this size, as many small writes are slow.
+const WRITE_BYTES: u64 = 1048576
+
 /// Replaces `path` only once every batch is written.
 priv fn write_json(path: str, m: MappedEncoder, weights: [u8], texts: [view str], single: bool) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     // As `Fs.write`: a new file is private, a replaced one keeps its permissions.
@@ -193,13 +196,19 @@ priv fn write_json(path: str, m: MappedEncoder, weights: [u8], texts: [view str]
     }
     let file = std.sys.AtomicFile.create(path, mode)?
     try {
+        let joined = std.bytes.Bytes.with_capacity(2 * WRITE_BYTES)
         let at: u64 = 0
         while at == 0 || at < texts.len() {
             for chunk in batch_chunks(m, weights, texts, at, single, true) {
-                std.sys.AtomicFile.write_all(file, chunk)?
+                joined.push_bytes(chunk.view_of())
+                if joined.len() >= WRITE_BYTES {
+                    std.sys.AtomicFile.write_all(file, joined)?
+                    joined.clear()
+                }
             }
             at += BATCH
         }
+        std.sys.AtomicFile.write_all(file, joined)?
     } catch {
         e => {
             std.sys.AtomicFile.abort(move file)
@@ -213,7 +222,7 @@ priv fn close_map(move m: std.ReadMap) {
     if (try std.ReadMap.close(move m)).is_err() {}
 }
 
-priv fn load_from_files(files: ModelFiles, weights: [u8], query: bool) -> MappedEncoder needs { std.sys.Fs } fails { ModelError, std.sys.IoError } {
+priv fn load_from_files(files: ModelFiles, weights: [u8], query: bool) -> MappedEncoder needs { std.sys.Fs, std.sys.Env } fails { ModelError, std.sys.IoError } {
     let tok_map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(files.tokenizer))?
     defer close_map(move tok_map)
     let config = std.sys.Fs.read(files.config)?

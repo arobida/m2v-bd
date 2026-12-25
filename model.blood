@@ -142,10 +142,10 @@ priv enum MappedEncoder {
     Document(SparseModel),
 }
 
-priv fn load_mapped_encoder(tokenizer: [u8], model: [u8], config: [u8], query: bool) -> MappedEncoder fails { ModelError } {
+priv fn load_mapped_encoder(tokenizer: [u8], model: [u8], config: [u8], query: bool) -> MappedEncoder needs { std.sys.Fs, std.sys.Env } fails { ModelError } {
     try {
         let cfg = model_config(config)?
-        let tok = Tokenizer.from_json(tokenizer)?
+        let tok = load_tokenizer(tokenizer, CACHE_MIN_BYTES)?
         let file = SafeTensors.parse(model)?
         if file.find("embeddings.indptr") is .Some(_) {
             let sparse = sparse_load(move tok, file, model, config, cfg.max_length)?
@@ -211,6 +211,18 @@ priv fn row_value(dtype: RowType, row: [u8], j: u64) -> f32 {
     }
 }
 
+/// `f16x8.to_f32`, always inlined: as a call per 8 columns it tripled the CPU
+/// cycles of encoding documents with an F16 model.
+@inline(always)
+priv fn widen_half(v: simd<f16, 8>) -> simd<f32, 8> {
+    std.simd.f32x8.from_array([
+        std.simd.f16x8.lane(v, 0).to_f32(), std.simd.f16x8.lane(v, 1).to_f32(),
+        std.simd.f16x8.lane(v, 2).to_f32(), std.simd.f16x8.lane(v, 3).to_f32(),
+        std.simd.f16x8.lane(v, 4).to_f32(), std.simd.f16x8.lane(v, 5).to_f32(),
+        std.simd.f16x8.lane(v, 6).to_f32(), std.simd.f16x8.lane(v, 7).to_f32(),
+    ])
+}
+
 /// Adds the weighted rows of `ids` to `sum`, a pass over the tokens for every
 /// `COLUMNS` elements. Each element adds up in token order, to round as Rust does.
 priv fn add_rows(mut sum: [f32], core: DenseCore, file: [u8], ids: [u32]) {
@@ -227,7 +239,7 @@ priv fn add_rows(mut sum: [f32], core: DenseCore, file: [u8], ids: [u32]) {
                 let at = row_at(core, tok, 2) + from * 2
                 let row = file[at..at + COLUMNS * 2]
                 for k in 0..8 {
-                    let x = std.simd.f16x8.to_f32(std.simd.f16x8.load(row, k * 16))
+                    let x = widen_half(std.simd.f16x8.load(row, k * 16))
                     acc[k] = std.simd.f32x8.add(acc[k], std.simd.f32x8.mul(x, by))
                 }
             } else {

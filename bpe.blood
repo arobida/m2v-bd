@@ -84,7 +84,7 @@ fn parse_bpe(root: std.json.Cursor, model: std.json.Cursor, vocab_json: [u8], me
     merges.sort_by_key { m => m.pair }
     merges.dedup_by { a, b => a.pair == b.pair }
 
-    let byte_ids: Option<Vec<Option<u32>>> = if json_flag(model, "byte_fallback")? { .Some(byte_piece_ids(vocab)) } else { .None }
+    let byte_ids: Option<Vec<Option<u32>>> = if json_flag(model, "byte_fallback")? { .Some(byte_piece_ids { piece => table_get(vocab, piece) }) } else { .None }
     let fuse_unk = json_flag(model, "fuse_unk")?
     let ignore_merges = json_flag(model, "ignore_merges")?
     (vocab, unk_id, .Bpe(Bpe { pipeline, merges, merged, fuse_unk, ignore_merges, byte_ids }))

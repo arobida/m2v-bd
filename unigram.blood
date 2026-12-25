@@ -5,8 +5,6 @@ namespace m2v_bd
 
 struct Unigram {
     pipeline: Pipeline
-    /// By id.
-    scores: Vec<f64>
     unk_score: f64
     /// Ids of the 256 `<0xXX>` pieces, under byte fallback.
     byte_ids: Option<Vec<Option<u32>>>
@@ -18,28 +16,34 @@ struct Unigram {
 /// The pieces as a trie. Nodes are numbered breadth first, so the children of
 /// node `n` are the nodes `first[n]..first[n + 1]`, sorted by their `label` byte.
 /// Node 0 is the root, so it also stands for "no child".
+///
+/// `data` holds everything, little endian:
+/// - `nodes + 1` records of 8 bytes: `first: u32`, then `id: u32`, the id of the
+///   piece ending at the node or `NO_PIECE`. The last record is a sentinel.
+/// - `pieces` scores by id, each the u64 bits of an f64.
+/// - `nodes` label bytes.
 struct Trie {
-    /// The root's child for each byte.
+    /// The root's child for each byte, derived from `data`.
     root: Vec<u32>
-    first: Vec<u32>
-    label: Vec<u8>
-    /// Id of the piece ending at each node, or `NO_PIECE`.
-    id: Vec<u32>
+    nodes: u64
+    pieces: u64
+    /// Where the label bytes start in `data`.
+    labels: u64
+    data: Vec<u8>
 }
 
 /// Real ids are smaller.
 const NO_PIECE: u32 = std.u32.MAX
 
-fn trie_new(pieces: VocabTable) -> Trie fails { BadTokenizer } {
+fn trie_new(pieces: VocabTable, scores: [f64]) -> Trie fails { BadTokenizer } {
     let bytes: u64 = 0
     for e in pieces.entries { bytes += e.key.len() }
     // At most a node per key byte besides the root, so node numbers fit u32.
     if bytes >= std.u32.MAX.to_u64() { fail unsupported("vocab is too large") }
     let est = pieces.entries.len() * 2 + 1
-    let first: Vec<u32> = Vec.with_capacity(est + 1)
+    let data: Vec<u8> = Vec.with_capacity(8 * (est + 1) + 8 * scores.len() + est)
     let label: Vec<u8> = Vec.with_capacity(est)
     label.push(0)
-    let id: Vec<u32> = Vec.with_capacity(est)
     // The sorted entries under each node.
     let ranges: Vec<(u32, u32)> = Vec.with_capacity(est)
     ranges.push((0, pieces.entries.len().to_u32()))
@@ -60,8 +64,8 @@ fn trie_new(pieces: VocabTable) -> Trie fails { BadTokenizer } {
             piece = pieces.entries[at].id
             at += 1
         }
-        id.push(piece)
-        first.push(label.len().to_u32())
+        data.push_u32_le(label.len().to_u32())
+        data.push_u32_le(piece)
         while at < end {
             let byte = key_byte(pieces, at, depth)
             let from = at
@@ -72,11 +76,31 @@ fn trie_new(pieces: VocabTable) -> Trie fails { BadTokenizer } {
         }
         node += 1
     }
-    first.push(label.len().to_u32())
-    let root: Vec<u32> = Vec.filled(256, 0)
-    for child in first[0]..first[1] { root[label[child.to_u64()].to_u64()] = child }
-    Trie { root, first, label, id }
+    let nodes = label.len()
+    data.push_u32_le(nodes.to_u32())
+    data.push_u32_le(NO_PIECE)
+    for s in scores { data.push_u64_le(s.to_bits()) }
+    for b in label { data.push(b) }
+    trie_from_data(nodes, scores.len(), move data)
 }
+
+/// A `Trie` from its parts; `data` must have the layout `Trie` documents.
+fn trie_from_data(nodes: u64, pieces: u64, move data: Vec<u8>) -> Trie {
+    let t = Trie { root: Vec.filled(256, 0), nodes, pieces, labels: 8 * (nodes + 1) + 8 * pieces, data }
+    for child in t.first(0)..t.first(1) { t.root[t.label(child)] = child.to_u32() }
+    t
+}
+
+fn Trie.first(t: Trie, node: u64) -> u64 { std.bytes.load_u32_le(t.data, 8 * node).to_u64() }
+
+/// Id of the piece ending at `node`, or `NO_PIECE`.
+fn Trie.id_at(t: Trie, node: u64) -> u32 { std.bytes.load_u32_le(t.data, 8 * node + 4) }
+
+fn Trie.score(t: Trie, id: u32) -> f64 {
+    std.f64.from_bits(std.bytes.load_u64_le(t.data, 8 * (t.nodes + 1) + 8 * id.to_u64()))
+}
+
+fn Trie.label(t: Trie, node: u64) -> u8 { t.data[t.labels + node] }
 
 /// Byte `depth` of entry `i`'s key, which must be longer than `depth`.
 fn key_byte(pieces: VocabTable, i: u64, depth: u64) -> u8 {
@@ -88,17 +112,30 @@ fn key_byte(pieces: VocabTable, i: u64, depth: u64) -> u8 {
 /// The child of `node` along `byte`, or 0.
 fn Trie.child(t: Trie, node: u64, byte: u8) -> u64 {
     if node == 0 { return t.root[byte.to_u64()].to_u64() }
-    let a = t.first[node].to_u64()
-    let b = t.first[node + 1].to_u64()
+    // One bounds check for both.
+    let span = t.data[8 * node..8 * node + 12]
+    let a = std.bytes.load_u32_le(span, 0).to_u64()
+    let b = std.bytes.load_u32_le(span, 8).to_u64()
     while b - a > 8 {
         let mid = a + (b - a) / 2
-        if t.label[mid] <= byte { a = mid } else { b = mid }
+        if t.label(mid) <= byte { a = mid } else { b = mid }
     }
     while a < b {
-        if t.label[a] == byte { return a }
+        if t.label(a) == byte { return a }
         a += 1
     }
     0
+}
+
+/// The id of the piece spelled `key`, as `table_get` on the pieces.
+fn trie_get(t: Trie, key: [u8]) -> Option<u32> {
+    let node: u64 = 0
+    for byte in key {
+        node = t.child(node, byte)
+        if node == 0 { return .None }
+    }
+    let id = t.id_at(node)
+    if id == NO_PIECE { .None } else { .Some(id) }
 }
 
 // --- numbers -----------------------------------------------------------------
@@ -239,31 +276,54 @@ fn unigram_vocab(vocab_json: [u8]) -> (Vec<VocabEntry>, Vec<f64>) fails { std.js
 }
 
 /// Ids of the `<0xXX>` pieces.
-fn byte_piece_ids(pieces: VocabTable) -> Vec<Option<u32>> {
-    Vec.from_fn(256) { b => table_get(pieces, "<0x${std.text.fmt_hex_u64_upper(b, 2)}>") }
+fn byte_piece_ids(lookup: str -> Option<u32>) -> Vec<Option<u32>> {
+    Vec.from_fn(256) { b => lookup("<0x${std.text.fmt_hex_u64_upper(b, 2)}>") }
 }
 
-/// The vocab, the unk id and the rest of a Unigram model.
-fn parse_unigram(root: std.json.Cursor, model: std.json.Cursor, vocab_json: [u8]) -> (VocabTable, u32, Model) fails { std.json.Bad, BadTokenizer, std.Malformed } {
-    let pipeline = parse_pipeline(root)?
+/// What the slow loading steps make of a Unigram `tokenizer.json`; the vocab cache stores it.
+struct UnigramParts {
+    /// The JSON without `model`.
+    root: std.bytes.Bytes
+    /// `model` without `vocab` and `merges`.
+    model: std.bytes.Bytes
+    lowest: f64
+    /// `length_histogram` of the pieces, each counted once.
+    hist: [u64; 256]
+    overflow: Vec<u64>
+    trie: Trie
+}
+
+fn unigram_parts(move root: std.bytes.Bytes, move model: std.bytes.Bytes, vocab_json: [u8]) -> UnigramParts fails { std.json.Bad, BadTokenizer, std.Malformed } {
     let (entries, scores) = unigram_vocab(vocab_json)?
     if scores.is_empty() { fail malformed("empty vocab") }
     let lowest = scores[0]
     for s in scores { lowest = std.f64.min(lowest, s) }
     let vocab = table_new(move entries)
+    let trie = trie_new(vocab, scores)?
+    let (hist, overflow) = length_histogram(vocab)
+    UnigramParts { root, model, lowest, hist, overflow: move overflow, trie }
+}
+
+/// Shared by parsed and cached parts; `pipeline` is that of `parts.root`.
+fn unigram_tokenizer(move parts: UnigramParts, move pipeline: Pipeline) -> Tokenizer fails { std.json.Bad, BadTokenizer } {
+    let UnigramParts { root, model: model_bytes, lowest, hist, overflow, trie } = move parts
+    let model = std.json.Cursor.new(model_bytes)
+    // Ids are list positions, so this counts repeated pieces too.
+    let bound = trie.pieces
     let unk_id = NO_UNK
     if json_opt(model, "unk_id")? is .Some(c) {
         unk_id = json_u32(c)?
-        if unk_id.to_u64() >= scores.len() { fail malformed("unk_id is not in the vocab") }
-    } else if !pipeline.ends_in_bytes() || !has_all_bytes(vocab) {
+        if unk_id.to_u64() >= bound { fail malformed("unk_id is not in the vocab") }
+    } else if !pipeline.ends_in_bytes() || !has_all_bytes(trie) {
         // The reference fails on an unknown character, so there must not be any.
         fail unsupported("missing `unk_id`")
     }
     let byte_fallback = false
     if json_field(model, "byte_fallback")? is .Some(c) { byte_fallback = c.as_bool()? }
-    let byte_ids: Option<Vec<Option<u32>>> = if byte_fallback { .Some(byte_piece_ids(vocab)) } else { .None }
-    let trie = trie_new(vocab)?
-    (vocab, unk_id, .Unigram(Unigram { pipeline, scores, unk_score: lowest - 10.0, byte_ids, trie }))
+    let byte_ids: Option<Vec<Option<u32>>> = if byte_fallback { .Some(byte_piece_ids { piece => trie_get(trie, piece) }) } else { .None }
+    // A Unigram model looks its pieces up in the trie, so it needs no table.
+    let unigram: Model = .Unigram(Unigram { pipeline, unk_score: lowest - 10.0, byte_ids, trie })
+    finish_tokenizer(std.json.Cursor.new(root), table_new([]), unk_id, move unigram, hist, move overflow, bound, bound)?
 }
 
 /// The best known way to reach a byte position.
@@ -329,10 +389,10 @@ fn viterbi(t: Tokenizer, u: Unigram, text: str, mut out: Vec<u32>) {
         for at in start..b.len() {
             node = u.trie.child(node, b[at])
             if node == 0 { break }
-            let id = u.trie.id[node]
+            let id = u.trie.id_at(node)
             if id != NO_PIECE {
                 let end = at + 1
-                relax(mut best, end, BestPath { score: u.scores[id.to_u64()] + so_far, starts_at, id })
+                relax(mut best, end, BestPath { score: u.trie.score(id) + so_far, starts_at, id })
                 if end == next { single = true }
             }
         }
@@ -363,7 +423,7 @@ fn viterbi(t: Tokenizer, u: Unigram, text: str, mut out: Vec<u32>) {
 /// A fused unknown run is a piece if it spells one, else its bytes under byte
 /// fallback, else the unknown id.
 fn push_unknown_reversed(t: Tokenizer, u: Unigram, run: [u8], mut ids: Vec<u32>) {
-    if table_get(t.vocab, run) is .Some(id) {
+    if trie_get(u.trie, run) is .Some(id) {
         ids.push(id)
         return
     }

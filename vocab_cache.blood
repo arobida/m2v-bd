@@ -1,0 +1,135 @@
+namespace m2v_bd
+
+// Keeps the `UnigramParts` of a big tokenizer.json in a file, so later runs skip parsing it.
+//
+// Little endian: magic, xxh64 and length of tokenizer.json, xxh64 of all that
+// follows, lengths of the two JSON parts, nodes, pieces, `lowest` bits, 256
+// histogram counts, root JSON, model JSON, `Trie.data`.
+
+/// Ends in the format version: bump it when the layout or the parsing in front
+/// of it changes, else old caches would be used.
+const VOCAB_CACHE_MAGIC: str = "m2vvoc01"
+
+/// Smaller tokenizer.json files load in a few ms without a cache.
+const CACHE_MIN_BYTES: u64 = 4194304
+
+const CACHE_HEADER_BYTES: u64 = 2120
+
+/// `Tokenizer.from_json`, cached on disk for files of at least `min` bytes.
+/// Cache failures only cost the speedup.
+fn load_tokenizer(bytes: [u8], min: u64) -> Tokenizer needs { std.sys.Fs, std.sys.Env } fails { BadTokenizer } {
+    if bytes.len() < min { return Tokenizer.from_json(bytes)? }
+    let key = std.hash.xxh64(bytes, 0)
+    let path = vocab_cache_path(key)
+    if path is .Some(p) {
+        // A hit needs no UTF-8 check: these bytes passed it before the file was written.
+        if vocab_cache_read(p, key, bytes.len()) is .Some(parts) {
+            try { return cached_tokenizer(move parts)? } catch { _ => {} }
+        }
+    }
+    let (t, header) = load_json(bytes, if path is .Some(_) { .Some(key) } else { .None })?
+    if path is .Some(p) && header is .Some(h) && t.model is .Unigram(u) {
+        vocab_cache_write(p, h.clone(), u.trie.data)
+    }
+    t
+}
+
+fn cached_tokenizer(move parts: UnigramParts) -> Tokenizer fails { std.json.Bad, BadTokenizer } {
+    let pipeline = parse_pipeline(std.json.Cursor.new(parts.root))?
+    unigram_tokenizer(move parts, move pipeline)?
+}
+
+fn vocab_cache_path(key: u64) -> Option<str> needs { std.sys.Env } {
+    try {
+        let path = std.path.join(cache_root()?, "vocab/${std.text.fmt_hex_u64(key, 16)}")
+        .Some(path)
+    } catch {
+        ModelError { .. } => .None
+    }
+}
+
+/// Everything before the trie data, the checksum still zero. `.None` for the
+/// rare vocab with overlong pieces, which the format leaves out.
+fn vocab_cache_header(parts: UnigramParts, key: u64, file_len: u64) -> Option<Vec<u8>> {
+    if !parts.overflow.is_empty() { return .None }
+    let out: Vec<u8> = Vec.with_capacity(CACHE_HEADER_BYTES + parts.root.len() + parts.model.len())
+    for b in std.bytes.of_str(VOCAB_CACHE_MAGIC) { out.push(b) }
+    for n in [key, file_len, 0u64, parts.root.len(), parts.model.len(), parts.trie.nodes, parts.trie.pieces, parts.lowest.to_bits()] {
+        out.push_u64_le(n)
+    }
+    for n in parts.hist { out.push_u64_le(n) }
+    for b in parts.root.view_of() { out.push(b) }
+    for b in parts.model.view_of() { out.push(b) }
+    .Some(move out)
+}
+
+/// Covers the header after the checksum field, then the trie data.
+fn vocab_cache_checksum(sizes_and_hist: [u8], root: [u8], model: [u8], data: [u8]) -> u64 {
+    let h = std.hash.Xxh64.new(0)
+    std.hash.Xxh64.update(mut h, sizes_and_hist)
+    std.hash.Xxh64.update(mut h, root)
+    std.hash.Xxh64.update(mut h, model)
+    std.hash.Xxh64.update(mut h, data)
+    std.hash.Xxh64.finish(h)
+}
+
+/// `.None` unless the file is a whole, undamaged cache of this tokenizer.json.
+fn vocab_cache_read(path: str, key: u64, file_len: u64) -> Option<UnigramParts> needs { std.sys.Fs } {
+    try { vocab_cache_parse(path, key, file_len)? } catch { std.sys.IoError { .. } => .None }
+}
+
+fn vocab_cache_parse(path: str, key: u64, file_len: u64) -> Option<UnigramParts> needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Checked before opening, as opening a FIFO would block.
+    let stat = std.sys.Fs.stat(path)?
+    if !(stat.kind is .File) || stat.len < CACHE_HEADER_BYTES { return .None }
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let head = std.sys.Fs.read_exact_at(fd, 0, CACHE_HEADER_BYTES)?
+    if head[0..8] != std.bytes.of_str(VOCAB_CACHE_MAGIC) || std.bytes.load_u64_le(head, 8) != key || std.bytes.load_u64_le(head, 16) != file_len { return .None }
+    let root_len = std.bytes.load_u64_le(head, 32)
+    let model_len = std.bytes.load_u64_le(head, 40)
+    let nodes = std.bytes.load_u64_le(head, 48)
+    let pieces = std.bytes.load_u64_le(head, 56)
+    // Each is bounded by the file size first, so the sum cannot overflow.
+    let size = stat.len
+    if root_len > size || model_len > size || nodes == 0 || nodes > size / 9 || pieces > size / 8 { return .None }
+    let data_len = 9 * nodes + 8 * pieces + 8
+    if CACHE_HEADER_BYTES + root_len + model_len + data_len != size { return .None }
+    let root = std.sys.Fs.read_exact_at(fd, CACHE_HEADER_BYTES, root_len)?
+    let model = std.sys.Fs.read_exact_at(fd, CACHE_HEADER_BYTES + root_len, model_len)?
+    let data = std.sys.Fs.read_exact_at(fd, CACHE_HEADER_BYTES + root_len + model_len, data_len)?
+    if vocab_cache_checksum(head[32..CACHE_HEADER_BYTES], root, model, data) != std.bytes.load_u64_le(head, 24) { return .None }
+    let hist: [u64; 256] = [0; 256]
+    for i in 0..256 { hist[i] = std.bytes.load_u64_le(head, 72 + 8 * i) }
+    .Some(UnigramParts {
+        root: std.bytes.Bytes.from_vec(move root),
+        model: std.bytes.Bytes.from_vec(move model),
+        lowest: std.f64.from_bits(std.bytes.load_u64_le(head, 64)),
+        hist,
+        overflow: [],
+        trie: trie_from_data(nodes, pieces, move data),
+    })
+}
+
+/// Errors are ignored. No sync: the checksum catches a torn file.
+fn vocab_cache_write(path: str, move header: Vec<u8>, data: [u8]) needs { std.sys.Fs } {
+    header.put_u64_le(24, vocab_cache_checksum(header[32..header.len()], "", "", data))
+    try {
+        if std.path.parent_view_in(std.path.host_flavor(), path) is .Some(parent) {
+            std.sys.Fs.make_dir_all(parent.clone())?
+        }
+        let file = std.sys.AtomicFile.create(path, 0o600)?
+        try {
+            std.sys.AtomicFile.write_all(file, header)?
+            std.sys.AtomicFile.write_all(file, data)?
+        } catch {
+            e => {
+                std.sys.AtomicFile.abort(move file)
+                fail e
+            }
+        }
+        std.sys.AtomicFile.commit(move file)?
+    } catch {
+        std.sys.IoError { .. } => {}
+    }
+}
