@@ -203,7 +203,7 @@ Callers who can use one buffer should use `encode_batch`, which avoids the probl
 - **F16 weights.** In the command-line build `f16x8.to_f32` was a call per 8 columns; `widen_half` in [`model.blood`](../model.blood) is always inlined, which cut the CPU cycles of the code run to about a third.
 - **Writes.** `write_json` joins chunks into writes of about 1 MB. Overlapping writes with encoding gained nothing without the joining, and parallel `pwrite` was slower.
 - **Open question.** Multilingual `queries batch` and `docs single` encoding measured about 10% slower in two runs, possibly from the flat trie; the other four modes did not.
-- **`blink-code-16M`.** Measured since [2026-12-25 02:43](benchmarks/2026-12-25-024302/report.md). Encoding 4k code documents to JSON takes 50.9 ms, against 117.1 in Rust. Encoding alone, the F32 model is 4–21% slower than Rust in five of six modes, most in `queries batch`; the int8 model is faster in all six.
+- **`blink-code-16M`.** Measured since [2026-12-25 02:43](benchmarks/2026-12-25-024302/report.md). Encoding 4k code documents to JSON takes 50.9 ms, against 117.1 in Rust. Encoding alone, the F32 model is 4–21% slower than Rust in five of six modes, most in `queries batch`; the int8 model was faster in all six, but 12% slower in `queries batch` in the [next run](benchmarks/2026-12-25-030357/report.md).
 
 ---
 
@@ -215,7 +215,7 @@ Note that Blood keeps checked arithmetic (`+`, `-`, `*`, shifts, bounds) enabled
 |---|---|
 | Smaller [`PieceTable`](../word_piece.blood#L59) and ASCII lookup tables | A redesign without evidence that lookups are the bottleneck; `flat` already matches or beats Rust. It must keep the probe limit that guards against colliding keys |
 | Double-array trie, or direct child tables for [`Trie`](../unigram.blood#L21) | Multilingual encoding takes 0.39–0.47× Rust's time, and building them could slow loading. A cheaper variant was tried and dropped: one 16-byte node with score, first child and id, plus an 8-bytes-at-once child search, gained nothing (0.3–2% more cycles) |
-| Adding rows in groups of 4, 8 or 16 in [`add_rows`](../model.blood#L222) | Tried and dropped: slower in most cases (4 rows: up to 17%). Only 16 rows on `potion-base-32M` documents gained, about 7% |
+| Adding rows in groups of 4, 8 or 16 in [`add_rows`](../model.blood#L222) | Tried and dropped: slower in most cases (4 rows: up to 17%). Only 16 rows on `potion-base-32M` documents gained, about 7%. Tried again with one lookup per row in the [2026-12-25 03:03 run](benchmarks/2026-12-25-030357/report.md): 4–12% on those documents, but no proven gain against Rust on `blink-code-16M`, so reverted |
 | Hash table for [`Bpe.rank`](../bpe.blood#L93), byte-to-id table, single-symbol fast path in [`bpe_piece`](../bpe.blood#L144) | No benchmarked model uses BPE (`potion-code-16M-v2` is WordPiece), so there is nothing to measure a gain with. If it is reopened, start with the fast path, the smallest of the three |
 | Reusing buffers in `viterbi` and `Charsmap.apply` | Plausible, but not profiled |
 | Stopping Unigram and BPE at `max_length` | Only helps texts that reach the limit |
