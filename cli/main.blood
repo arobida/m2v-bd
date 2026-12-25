@@ -1,0 +1,126 @@
+namespace m2v_bd
+
+const USAGE: str = """
+Model2Vec CLI
+
+Usage: m2v_bd encode [-o FILE] [--query] [--] <INPUT> <MODEL>
+       m2v_bd encode-single [-o FILE] [--query] [--] <SENTENCE> <MODEL>
+
+encode         Embed a text, or each line of a file if INPUT is an existing path
+encode-single  Embed a single sentence
+
+MODEL is a local model folder or a Hugging Face repo ID.
+
+Options:
+  -o, --output FILE  Write the embeddings to FILE as JSON
+  --query            Encode search queries, not documents (sparse models only)
+  -h, --help         Print help
+  -V, --version      Print version
+
+"""
+
+pub struct BadUsage { message: str }
+
+pub enum Command {
+    Help,
+    Version,
+    Encode { input: str, model: str, output: Option<str>, single: bool, query: bool },
+}
+
+pub fn parse_args(args: [str]) -> Command fails { BadUsage } {
+    if args.is_empty() { fail BadUsage { message: "missing command" } }
+    let verb = args[0].clone()
+    if verb == "-h" || verb == "--help" || verb == "help" { return .Help }
+    if verb == "-V" || verb == "--version" { return .Version }
+    if verb != "encode" && verb != "encode-single" { fail BadUsage { message: "unknown command '$verb'" } }
+
+    let words: Vec<str> = []
+    let output: Option<str> = .None
+    let query = false
+    let options = true
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if !options || !a.starts_with("-") || a == "-" {
+            words.push(a)
+        } else if a == "--" {
+            options = false
+        } else if a == "-h" || a == "--help" {
+            return .Help
+        } else if a == "--query" {
+            query = true
+        } else if a == "-o" || a == "--output" {
+            if i == args.len() { fail BadUsage { message: "$a needs a file name" } }
+            output = .Some(args[i].clone())
+            i += 1
+        } else if a.starts_with("--output=") {
+            output = .Some(a[9..a.len()].clone())
+        } else {
+            fail BadUsage { message: "unknown option '$a' (put -- before text that starts with a dash)" }
+        }
+    }
+    if words.len() != 2 { fail BadUsage { message: "$verb takes a text and a model" } }
+    .Encode { input: words[0].clone(), model: words[1].clone(), output, single: verb == "encode-single", query }
+}
+
+priv fn run_encode(input: str, model: str, output: Option<str>, single: bool, query: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { ModelError, std.sys.IoError, std.Malformed } {
+    let from_file = !single && present(input)
+    let source = if from_file { std.sys.Fs.read_text(input)? } else { input.clone() }
+    let lines: Vec<view str> = if from_file {
+        std.text.lines_views(source)
+    } else {
+        let one: view str = source[0..source.len()]
+        [one]
+    }
+    let files = resolve_model_files(model)?
+    let model_map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(files.model))?
+    defer close_map(move model_map)
+    let weights = model_map.view_of()
+    let m = load_from_files(files, weights, query)?
+    if output is .Some(path) {
+        write_json(path, m, weights, lines, single)?
+    } else {
+        let out = std.io.StdoutWriter.new()
+        let json = !(m is .Dense(_))
+        let at: u64 = 0
+        while at == 0 || at < lines.len() {
+            for chunk in batch_chunks(m, weights, lines, at, single, json) {
+                std.io.StdoutWriter.write_bytes(mut out, chunk)?
+            }
+            at += BATCH
+        }
+        if json { std.io.StdoutWriter.write_byte(mut out, '\n')? }
+        std.io.StdoutWriter.finish(move out)?
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try {
+            match parse_args(std.os.args())? {
+                .Help => std.sys.Stdio.write_out(USAGE)?,
+                .Version => std.sys.Stdio.write_out("m2v_bd 0.1.0\n")?,
+                .Encode { input, model, output, single, query } => run_encode(input, model, output, single, query)?,
+            }
+            0
+        } catch {
+            BadUsage { message } => {
+                std.sys.Stdio.eprintln("error: $message\n\n$USAGE")
+                2
+            },
+            ModelError { message } => {
+                std.sys.Stdio.eprintln("error: $message")
+                1
+            },
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("error: $path: ${kind.message()}")
+                1
+            },
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("error: the input file is not valid UTF-8")
+                1
+            },
+        }
+    }
+}

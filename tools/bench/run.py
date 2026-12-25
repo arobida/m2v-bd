@@ -42,7 +42,7 @@ def digest(files):
 
 
 def sources():
-    return [f for f in REPO.glob("[!.]*.blood") if not f.name.endswith("_tests.blood")] + [REPO / "package.lock"]
+    return [f for f in REPO.glob("[!.]*.blood") if not f.name.endswith("_tests.blood") and f.name != "workspace.blood"] + [REPO / "package.lock"]
 
 
 def build(tmp):
@@ -170,7 +170,7 @@ def main():
         sys.exit('usage: python3 tools/bench/run.py "why this run is needed"')
     run = {"why": sys.argv[1].strip(), "date": f"{datetime.datetime.now():%Y-%m-%d %H:%M:%S}", "commit": sh("git", "rev-parse", "--short", "HEAD"),
            "dirty": bool(sh("git", "status", "--porcelain", "--", "*.blood", "package.lock")),
-           "source": digest(sources()), "data": digest(DATA.glob("*-*.txt")), "load": round(os.getloadavg()[0], 1)}
+           "source": digest(sources() + [REPO / "cli/main.blood"]), "data": digest(DATA.glob("*-*.txt")), "load": round(os.getloadavg()[0], 1)}
     with tempfile.TemporaryDirectory() as tmp:
         bins = build(pathlib.Path(tmp))
         run["cli"] = bench_cli(bins["tool"], pathlib.Path(tmp))

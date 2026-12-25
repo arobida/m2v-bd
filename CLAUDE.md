@@ -24,11 +24,11 @@ A Blood port of the [model2vec-rs](https://github.com/MinishLab/model2vec-rs) co
 
 ## Architecture
 
-All source files are in the root and share the namespace `m2v_bd`; tests are in `*_tests.blood`.
+The library package is in the root and the CLI is its own package in `cli/`, joined by `workspace.blood`. All source files share the namespace `m2v_bd`; tests are in `*_tests.blood`. Programs that depend on the library load every non-test root file, so nothing that needs `std.sys.Host` or `Stdio` can go there.
 
 A run goes through these layers:
 
-1. `main.blood` parses arguments, memory-maps the model, and encodes texts in parallel chunks. Chunks are joined in order, so output does not depend on scheduling. Dense vectors print in Rust's debug format on stdout but as JSON with `--output`; sparse rows are always JSON.
+1. `cli/main.blood` parses arguments and memory-maps the model, and `output.blood` encodes texts in parallel chunks. Chunks are joined in order, so output does not depend on scheduling. Dense vectors print in Rust's debug format on stdout but as JSON with `--output`; sparse rows are always JSON.
 2. `model_files.blood` turns a local folder or a Hugging Face repo ID into file paths, downloading with `curl` into `~/.cache/m2v-bd` (or `$XDG_CACHE_HOME/m2v-bd`).
 3. `model.blood` loads the config, tokenizer and tensors (`safetensors.blood`). A file with an `embeddings.indptr` tensor is a sparse model (`sparse.blood`, with separate query and document encoding); anything else is dense.
 4. `tokenizer.blood` turns text into ids, and the model pools the rows of those ids.
@@ -46,4 +46,4 @@ There are two ways to load a model: the CLI uses `MappedEncoder`, which borrows 
 
 ## Benchmarks
 
-`docs/benchmarks/README.md` describes the setup, which lives outside the repo in `~/.cache/m2v-bd-bench`. The runner builds the current source with `tools/bench/harness.blood.txt` in place of `main.blood`, so keep that file compiling when the `Encoder` API changes; `blood check` does not cover it. `docs/performance-report.md` holds the latest profiling findings.
+`docs/benchmarks/README.md` describes the setup, which lives outside the repo in `~/.cache/m2v-bd-bench`. The runner builds the current source with `tools/bench/harness.blood.txt` as its `main.blood`, so keep that file compiling when the `Encoder` API changes; `blood check` does not cover it. `docs/performance-report.md` holds the latest profiling findings.

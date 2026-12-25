@@ -22,7 +22,7 @@ pub fn resolve_model_files(repo_or_path: str) -> ModelFiles needs { std.sys.Fs, 
 }
 
 // Follows symlinks, like Rust's `Path::exists`.
-priv fn present(path: str) -> bool needs { std.sys.Fs } {
+pub fn present(path: str) -> bool needs { std.sys.Fs } {
     try {
         let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
         true

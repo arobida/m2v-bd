@@ -1,0 +1,6 @@
+Package {
+    name: "m2v_bd_cli"
+    version: "0.1.0"
+    entry: "m2v_bd.main"
+    deps: [Dep { name: "m2v_bd", source: .Path { path: ".." } }]
+}

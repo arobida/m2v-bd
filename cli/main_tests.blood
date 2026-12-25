@@ -1,0 +1,15 @@
+namespace m2v_bd
+
+test "parses options in any position" {
+    let args: Vec<str> = ["encode", "-o", "out.json", "hi", "--", "-model"]
+    let .Encode { input, model, output, single } = parse_args(args)? else { assert false; return }
+    assert input == "hi" && model == "-model" && !single
+    assert output == Option.Some("out.json")
+    let .Encode { query, .. } = parse_args(["encode", "--query", "a", "b"])? else { assert false; return }
+    assert query
+}
+
+test "refuses bad usage" {
+    let bad: Vec<Vec<str>> = [[], ["nope"], ["encode", "a"], ["encode", "a", "b", "c"], ["encode", "a", "b", "-o"], ["encode", "-x", "b"]]
+    for args in bad { assert (try parse_args(args)).is_err() }
+}
