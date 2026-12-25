@@ -189,6 +189,21 @@ Callers who can use one buffer should use `encode_batch`, which avoids the probl
 - **Normalizer.** Consecutive one-character `Replace` steps are composed into one map when the model loads, and `Charsmap.apply` copies runs of plain ASCII. Tests compare both with the step-by-step versions on generated texts.
 - **Loading.** Vocab keys that share their first 8 bytes are sorted by the next 8 before whole keys are compared, and the trie is built from the stored prefixes.
 
+### 3.6 Vocab Cache, F16 Inlining and Joined Writes ([`2026-12-25-021418`](benchmarks/2026-12-25-021418/report.md))
+
+"Before" is the [01:36 run](benchmarks/2026-12-25-013617/report.md).
+
+| Task | Before | After | Ratio before | Ratio after |
+|---|---:|---:|---:|---:|
+| One text, `multilingual-128M` | 188.1 ms / 91.1 MB | **13.4 ms / 40.6 MB** | 0.15 | **0.01** |
+| 4k code documents to JSON | 77.4 ms | **52.0 ms** | 0.19 | **0.12** |
+| 100k queries to JSON, `2M` | 81.0 ms | **64.9 ms** | 0.33 | **0.25** |
+
+- **Vocab cache.** [`load_tokenizer`](../vocab_cache.blood) saves the parsed vocab of a Unigram `tokenizer.json` of 4 MiB or more, keyed by the hash of its content. The first run with a model still takes about 190 ms. A damaged, outdated or unwritable cache falls back to the full parse. Bump `VOCAB_CACHE_MAGIC` whenever the parsing in front of it or the layout changes. Old cache files are never removed. The library API does no file I/O.
+- **F16 weights.** In the command-line build `f16x8.to_f32` was a call per 8 columns; `widen_half` in [`model.blood`](../model.blood) is always inlined, which cut the CPU cycles of the code run to about a third.
+- **Writes.** `write_json` joins chunks into writes of about 1 MB. Overlapping writes with encoding gained nothing without the joining, and parallel `pwrite` was slower.
+- **Open question.** Multilingual `queries batch` and `docs single` encoding measured about 10% slower in two runs, possibly from the flat trie; the other four modes did not.
+
 ---
 
 ## 4. Shelved Until a Profile Points to Them
