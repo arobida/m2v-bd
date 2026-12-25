@@ -59,7 +59,7 @@ test "parent folders match Rust" {
 }
 
 test "repo ID validation" {
-    for good in ["name", "minishlab/potion-base-2M", "a_b/c.d"] {
+    for good in ["name", "minishlab/blink-8M", "a_b/c.d"] {
         assert valid_repo_id(good)
     }
     for bad in ["", "a/", "/a", "a/b/c", "-a", "a/-b", ".a", "a/..", "a..b", "a b", "a?x", "a%2e", "a\\b", "a\nb", "caf\u{e9}"] {
