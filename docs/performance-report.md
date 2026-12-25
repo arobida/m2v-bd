@@ -199,7 +199,7 @@ Callers who can use one buffer should use `encode_batch`, which avoids the probl
 | 4k code documents to JSON | 77.4 ms | **52.0 ms** | 0.19 | **0.12** |
 | 100k queries to JSON, `2M` | 81.0 ms | **64.9 ms** | 0.33 | **0.25** |
 
-- **Vocab cache.** [`load_tokenizer`](../vocab_cache.blood) saves the parsed vocab of a Unigram `tokenizer.json` of 4 MiB or more, keyed by the hash of its content. The first run with a model still takes about 190 ms. A damaged, outdated or unwritable cache falls back to the full parse. Bump `VOCAB_CACHE_MAGIC` whenever the parsing in front of it or the layout changes. Old cache files are never removed. The library API does no file I/O.
+- **Vocab cache.** [`load_tokenizer`](../vocab_cache.blood) saves the parsed vocab of a Unigram `tokenizer.json` of 4 MiB or more, keyed by the hash of its content. The first run with a model still takes about 190 ms. A damaged, outdated or unwritable cache falls back to the full parse. Bump `VOCAB_CACHE_MAGIC` whenever the parsing in front of it or the layout changes. A test fails if the file format changes without that bump. The four most recently used files are kept. The library API does no file I/O.
 - **F16 weights.** In the command-line build `f16x8.to_f32` was a call per 8 columns; `widen_half` in [`model.blood`](../model.blood) is always inlined, which cut the CPU cycles of the code run to about a third.
 - **Writes.** `write_json` joins chunks into writes of about 1 MB. Overlapping writes with encoding gained nothing without the joining, and parallel `pwrite` was slower.
 - **Open question.** Multilingual `queries batch` and `docs single` encoding measured about 10% slower in two runs, possibly from the flat trie; the other four modes did not.

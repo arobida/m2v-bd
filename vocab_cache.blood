@@ -15,8 +15,15 @@ const CACHE_MIN_BYTES: u64 = 4194304
 
 const CACHE_HEADER_BYTES: u64 = 2120
 
+/// Cached vocabs kept, the most recently used ones: about 18 MB each.
+const CACHE_MAX_FILES: u64 = 4
+
+/// A staging file this much older than a new cache file was left by a killed run.
+const STAGING_MAX_AGE_NS: i64 = 3600000000000
+
 /// `Tokenizer.from_json`, cached on disk for files of at least `min` bytes.
-/// Cache failures only cost the speedup.
+/// The key is the content of the selected model's file, so another model or a
+/// new version of it never gets the wrong vocab. Cache failures only cost the speedup.
 fn load_tokenizer(bytes: [u8], min: u64) -> Tokenizer needs { std.sys.Fs, std.sys.Env } fails { BadTokenizer } {
     if bytes.len() < min { return Tokenizer.from_json(bytes)? }
     let key = std.hash.xxh64(bytes, 0)
@@ -24,6 +31,8 @@ fn load_tokenizer(bytes: [u8], min: u64) -> Tokenizer needs { std.sys.Fs, std.sy
     if path is .Some(p) {
         // A hit needs no UTF-8 check: these bytes passed it before the file was written.
         if vocab_cache_read(p, key, bytes.len()) is .Some(parts) {
+            // Marks the file as used, for `vocab_cache_prune`.
+            try { std.sys.Fs.set_times(p, .Omit, .Now)? } catch { std.sys.IoError { .. } => {} }
             try { return cached_tokenizer(move parts)? } catch { _ => {} }
         }
     }
@@ -112,6 +121,7 @@ fn vocab_cache_parse(path: str, key: u64, file_len: u64) -> Option<UnigramParts>
 }
 
 /// Errors are ignored. No sync: the checksum catches a torn file.
+/// Removes old cache files after a successful write.
 fn vocab_cache_write(path: str, move header: Vec<u8>, data: [u8]) needs { std.sys.Fs } {
     header.put_u64_le(24, vocab_cache_checksum(header[32..header.len()], "", "", data))
     try {
@@ -129,7 +139,42 @@ fn vocab_cache_write(path: str, move header: Vec<u8>, data: [u8]) needs { std.sy
             }
         }
         std.sys.AtomicFile.commit(move file)?
+        vocab_cache_prune(path)?
     } catch {
         std.sys.IoError { .. } => {}
     }
+}
+
+fn is_cache_name(name: str) -> bool {
+    let b = std.bytes.of_str(name)
+    if b.len() != 16 { return false }
+    for c in b { if !std.text.is_ascii_hexdigit(c) { return false } }
+    true
+}
+
+/// Keeps `written` and the most recently used other cache files, `CACHE_MAX_FILES`
+/// in all. Only touches files named like those of this cache.
+fn vocab_cache_prune(written: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.parent(written) ?? return
+    let now = std.sys.Fs.stat(written)?.modified.ns
+    let others: Vec<(i64, str)> = []
+    for entry in std.sys.Fs.list(dir)? {
+        if !(entry.kind is .File) { continue }
+        let path = std.path.join(dir, entry.name)
+        let staging = entry.name.len() > 17 && entry.name.starts_with(".") && entry.name[17..].starts_with(".blood-tmp-")
+        if path == written || (!staging && !is_cache_name(entry.name)) { continue }
+        // Another run may have removed it since the listing.
+        let modified = try { std.sys.Fs.stat(path)?.modified.ns } catch { std.sys.IoError { .. } => continue }
+        if !staging {
+            others.push((modified, path))
+        } else if modified < now - STAGING_MAX_AGE_NS {
+            vocab_cache_remove(path)
+        }
+    }
+    std.slice.sort(mut others)
+    for i in 0..others.len().saturating_sub(CACHE_MAX_FILES - 1) { vocab_cache_remove(others[i].1) }
+}
+
+fn vocab_cache_remove(path: str) needs { std.sys.Fs } {
+    try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => {} }
 }

@@ -95,3 +95,71 @@ test "an unusable cache directory still loads, and only Unigram files are cached
         }
     }
 }
+
+test "each selected model gets its own vocab, and switching back is a hit" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("m2v")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("XDG_CACHE_HOME", root)
+            let models = [cache_fixture("-1"), cache_fixture("-9")]
+            let want = [fingerprint(Tokenizer.from_json(json)?) for json in models]
+            assert want[0] != want[1]
+            for round in 0..3 {
+                for i in 0..2 {
+                    let hit = vocab_cache_read(cache_file(models[i]), std.hash.xxh64(models[i], 0), models[i].len()) is .Some(_)
+                    assert hit == (round > 0)
+                    assert cached_fingerprint(models[i])? == want[i]
+                }
+            }
+        }
+    }
+}
+
+test "only the most recently used cache files are kept" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("m2v")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("XDG_CACHE_HOME", root)
+            let models = [cache_fixture("-${i + 1}") for i in 0..CACHE_MAX_FILES + 1]
+            for i in 0..CACHE_MAX_FILES {
+                let _ = cached_fingerprint(models[i])?
+                std.sys.Fs.set_times(cache_file(models[i]), .Omit, .At { value: std.time.Timestamp { ns: (i.to_i64() + 1) * 1000000000 } })?
+            }
+            let dir = std.path.join(root, "m2v-bd/vocab")
+            let foreign = std.path.join(dir, "notes.txt")
+            let stale = std.path.join(dir, ".0123456789abcdef.blood-tmp-1-1")
+            let active = std.path.join(dir, ".0123456789abcdef.blood-tmp-1-2")
+            for path in [foreign.clone(), stale.clone(), active.clone()] { std.sys.write_text(path, "x")? }
+            for path in [foreign.clone(), stale.clone()] {
+                std.sys.Fs.set_times(path, .Omit, .At { value: std.time.Timestamp { ns: 1 } })?
+            }
+
+            // Using the oldest one makes the second the next to go.
+            let _ = cached_fingerprint(models[0])?
+            let _ = cached_fingerprint(models[CACHE_MAX_FILES])?
+            for i in 0..models.len() { assert std.sys.Fs.exists(cache_file(models[i]))? == (i != 1) }
+            assert std.sys.Fs.exists(foreign)? && std.sys.Fs.exists(active)?
+            assert !std.sys.Fs.exists(stale)?
+        }
+    }
+}
+
+// If this fails, cache files changed: bump `VOCAB_CACHE_MAGIC`, then update the hash.
+test "the cache format matches its version" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("m2v")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("XDG_CACHE_HOME", root)
+            let json = cache_fixture("-1")
+            let _ = cached_fingerprint(json)?
+            let hash = std.text.fmt_hex_u64(std.hash.xxh64(std.sys.Fs.read(cache_file(json))?, 0), 16)
+            assert "$VOCAB_CACHE_MAGIC $hash" == "m2vvoc01 8c56e5b15ff6bdf2"
+        }
+    }
+}
