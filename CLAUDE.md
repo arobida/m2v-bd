@@ -10,7 +10,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 blood check                       # typecheck and ownership
 blood test                        # all tests
 blood test -k "part of a name"    # tests whose name contains the text; --list shows names
-blood build main -o m2v_bd        # the CLI (the binary is gitignored)
+blood build m2v_bd.main -o m2v_bd  # the CLI (the binary is gitignored)
 ```
 
 There is no formatter.
