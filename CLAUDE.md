@@ -13,7 +13,7 @@ blood test -k "part of a name"    # tests whose name contains the text; --list s
 blood build main -o m2v_bd        # the CLI (the binary is gitignored)
 ```
 
-`blood lint` also reports on the `regex` dependency under `.blood/pkgs`; ignore those lines. There is no formatter.
+There is no formatter.
 
 `unicode_tables.blood` is generated, so change `tools/ucd-gen` instead of editing it:
 `cargo run --release --manifest-path tools/ucd-gen/Cargo.toml > unicode_tables.blood`

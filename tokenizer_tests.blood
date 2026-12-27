@@ -542,7 +542,7 @@ test "the piece table finds the same longest piece as the sorted vocab" {
     for word in words {
         let b = std.bytes.of_str(word)
         for at in 0..b.len() {
-            if b[at] & 0xC0 != 0x80 { assert p.longest(b, at) == table_longest(vocab, b, at) }
+            assert b[at] & 0xC0 == 0x80 || p.longest(b, at) == table_longest(vocab, b, at)
         }
     }
 }
