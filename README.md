@@ -17,7 +17,7 @@ Sparse models such as `minishlab/shimmer` work too. They encode documents, or se
 ./m2v_bd encode-single --query "how do cats purr" minishlab/shimmer
 ```
 
-- Hub downloads need `curl` and are cached in `~/.cache/m2v-bd` (or `$XDG_CACHE_HOME/m2v-bd`). No token is sent, so download private models yourself and pass the folder.
+- Hub downloads need `curl` and are cached in `~/.cache/m2v-bd` (or `$XDG_CACHE_HOME/m2v-bd`). Set `HF_TOKEN` or `HUGGING_FACE_HUB_TOKEN` to send a bearer token for private or gated models; `HF_TOKEN` takes precedence.
 - Loading a `tokenizer.json` of 4 MiB or more with a Unigram model saves the parsed vocab in `vocab/` under that cache directory (about 18 MB for the multilingual model), so later runs start much faster. Each model gets its own file, matched by the content of its `tokenizer.json`, and the four most recently used are kept. The folder is safe to delete.
 - Supported tokenizers: WordPiece with BERT normalization, Unigram, and BPE. Unigram and BPE work with Metaspace, ByteLevel, WhitespaceSplit and Split pre-tokenizers, and with SentencePiece `Precompiled` normalizers. Added tokens work with all their flags. Anything else is refused with an error.
 - Blood library API: `resolve_model_files`, `Encoder`, and teacher tokenization on `Tokenizer`, documented below. The Rust and Python library APIs are not reproduced.
@@ -35,7 +35,7 @@ m2v_bd can also be a dependency of another Blood program, which calls `resolve_m
 Package {
     name: "demo"
     entry: "demo.main"
-    deps: [Dep { name: "m2v_bd", source: .Git { url: "https://github.com/arobida/m2v-bd.git", tag: "v0.1.2" }, caps: [.Fs, .Env, .Process, .Scheduler] }]
+    deps: [Dep { name: "m2v_bd", source: .Git { url: "https://github.com/arobida/m2v-bd.git", tag: "v0.1.3" }, caps: [.Fs, .Env, .Process, .Scheduler] }]
 }
 ```
 

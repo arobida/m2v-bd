@@ -82,6 +82,22 @@ test "a 404 falls through to the next layout" {
     assert resolve_hub_model_files("d", { _ => false }) is .None
 }
 
+test "hub token prefers HF_TOKEN and builds curl auth" {
+    assert curl_auth(.None) == []
+    assert curl_auth(.Some("abc")) == ["--header", "Authorization: Bearer abc"]
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.unset("HF_TOKEN")
+        std.sys.Env.Test.unset("HUGGING_FACE_HUB_TOKEN")
+        assert hub_token() == .None
+        std.sys.Env.Test.set("HUGGING_FACE_HUB_TOKEN", "hug")
+        assert hub_token() == .Some("hug")
+        std.sys.Env.Test.set("HF_TOKEN", "hf")
+        assert hub_token() == .Some("hf")
+        std.sys.Env.Test.set("HF_TOKEN", "")
+        assert hub_token() == .Some("hug")
+    }
+}
+
 test "cached files are reused without running curl" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("m2v")?

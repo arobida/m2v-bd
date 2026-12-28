@@ -136,7 +136,24 @@ priv fn download_model_files(repo: str) -> ModelFiles needs { std.sys.Fs, std.sy
     fail ModelError { message: "could not load '$repo' from HuggingFace Hub: no valid model layout found" }
 }
 
-priv fn curl_command(url: str, out: str) -> std.sys.Command {
+/// The Hugging Face token, if set: `HF_TOKEN` takes precedence over `HUGGING_FACE_HUB_TOKEN`.
+priv fn hub_token() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("HF_TOKEN") is .Some(token) && token.len() > 0 { return .Some(token) }
+    if std.sys.Env.var("HUGGING_FACE_HUB_TOKEN") is .Some(token) && token.len() > 0 { return .Some(token) }
+    .None
+}
+
+/// curl args that attach the Hugging Face token, when one is set.
+priv fn curl_auth(token: Option<str>) -> Vec<str> {
+    let args: Vec<str> = []
+    if token is .Some(t) {
+        args.push("--header")
+        args.push("Authorization: Bearer $t")
+    }
+    args
+}
+
+priv fn curl_command(url: str, out: str) -> std.sys.Command needs { std.sys.Env } {
     let cmd = std.sys.command("curl")
     // "-q" must come first: it keeps ~/.curlrc from adding headers or credentials.
     for a in ["-q", "--silent", "--show-error", "--fail", "--globoff", "--location",
@@ -145,6 +162,7 @@ priv fn curl_command(url: str, out: str) -> std.sys.Command {
         "--write-out", "%{http_code}", "--output"] {
         std.sys.arg(mut cmd, a)
     }
+    for a in curl_auth(hub_token()) { std.sys.arg(mut cmd, a) }
     std.sys.arg(mut cmd, out)
     std.sys.arg(mut cmd, url)
     cmd
@@ -152,7 +170,7 @@ priv fn curl_command(url: str, out: str) -> std.sys.Command {
 
 // Downloads into an exclusive temp file and renames it over `dest` only on success.
 // `false` means the Hub answered 404.
-priv fn download_file(repo: str, file: str, dest: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { ModelError, std.sys.IoError } {
+priv fn download_file(repo: str, file: str, dest: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { ModelError, std.sys.IoError } {
     if std.path.parent_view_in(std.path.host_flavor(), dest) is .Some(parent) {
         std.sys.Fs.make_dir_all(parent.clone())?
     }
@@ -172,7 +190,7 @@ priv fn download_file(repo: str, file: str, dest: str) -> bool needs { std.sys.F
     status
 }
 
-priv fn run_curl(repo: str, file: str, out: str) -> bool needs { std.sys.Process } fails { ModelError } {
+priv fn run_curl(repo: str, file: str, out: str) -> bool needs { std.sys.Env, std.sys.Process } fails { ModelError } {
     let cmd = curl_command("https://huggingface.co/$repo/resolve/main/$file", out)
     let run = try { std.sys.run_bytes(cmd, 65536)? } catch {
         std.sys.IoError { kind, .. } => {
@@ -186,6 +204,9 @@ priv fn run_curl(repo: str, file: str, out: str) -> bool needs { std.sys.Process
     let code = std.text.from_utf8_lossy(run.stdout)
     if code == "404" { return false }
     let detail = std.text.from_utf8_lossy(run.stderr)
-    let hint: str = if code == "401" { " (HTTP 401: the repo does not exist or is private)" } else { "" }
+    let hint: str = if code == "401" {
+        if hub_token() is .Some(_) { " (HTTP 401: the token was rejected or lacks access)" }
+        else { " (HTTP 401: the repo does not exist, is private, or is gated; set HF_TOKEN)" }
+    } else { "" }
     fail ModelError { message: "could not download $file from '$repo'$hint: ${detail.trim()}" }
 }
