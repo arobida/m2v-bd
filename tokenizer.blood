@@ -949,3 +949,14 @@ fn tokenize_into(t: Tokenizer, text: str, max_length: Option<u64>, mut ids: Vec<
     if max_length is .Some(max) { ids.truncate(std.num.min(ids.len(), max)) }
     ids.retain { id => id != t.unk_id }
 }
+
+/// Content ids for a teacher encoder (BERT, XLM-R), without special tokens or padding.
+/// Runs the loaded pipeline on `text`, keeps `unk_id` tokens, and keeps at most the
+/// first `max_length` ids, with no `median_token_length` character pre-truncation. The caller
+/// wraps `[CLS]`/`[SEP]` or `<s>`/`</s>` and pads, passing the content budget as `max_length`.
+pub fn Tokenizer.tokenize_teacher(t: Tokenizer, text: str, max_length: u64) -> Vec<u32> {
+    let ids: Vec<u32> = Vec.with_capacity(std.num.min(max_length, text.len() / 3 + 1))
+    encode(t, text, max_length, mut ids)
+    ids.truncate(std.num.min(ids.len(), max_length))
+    ids
+}

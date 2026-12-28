@@ -100,7 +100,7 @@ pub fn main() -> u8 {
         try {
             match parse_args(std.os.args())? {
                 .Help => std.sys.Stdio.write_out(USAGE)?,
-                .Version => std.sys.Stdio.write_out("m2v_bd 0.1.1\n")?,
+                .Version => std.sys.Stdio.write_out("m2v_bd 0.1.2\n")?,
                 .Encode { input, model, output, single, query } => run_encode(input, model, output, single, query)?,
             }
             0

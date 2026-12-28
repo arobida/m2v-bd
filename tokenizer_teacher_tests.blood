@@ -1,0 +1,118 @@
+namespace m2v_bd
+
+fn teacher_wp_json() -> Vec<u8> {
+    std.bytes.of_str(r###"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[{"id":0,"content":"[UNK]","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true},{"id":1,"content":"[CLS]","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true},{"id":2,"content":"[SEP]","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true},{"id":3,"content":"[PAD]","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true},{"id":4,"content":"[MASK]","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}],"normalizer":{"type":"BertNormalizer","clean_text":true,"handle_chinese_chars":true,"strip_accents":null,"lowercase":true},"pre_tokenizer":{"type":"BertPreTokenizer"},"post_processor":null,"decoder":null,"model":{"type":"WordPiece","unk_token":"[UNK]","continuing_subword_prefix":"##","max_input_chars_per_word":100,"vocab":{"[UNK]":0,"[CLS]":1,"[SEP]":2,"[PAD]":3,"[MASK]":4,"hello":5,"world":6,"##s":7,"wor":8,"##ld":9,"!":10,"a":11,"b":12,"un":13,"##known":14}}}"###)
+}
+
+fn teacher_uni_json() -> Vec<u8> {
+    std.bytes.of_str(r###"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":{"type":"Metaspace","replacement":"▁","prepend_scheme":"always","split":true},"post_processor":null,"decoder":null,"model":{"type":"Unigram","unk_id":0,"vocab":[["<unk>",0.0],["▁",-2.0],["a",-1.0],["b",-1.0],["ab",-2.0],["▁a",-1.5],["xy",-1.0],["<pad>",-0.5],["<s>",-0.5],["▁xy",-0.8]]}}"###)
+}
+
+fn check_teacher(t: Tokenizer, text: str, max_length: u64, want: [u32]) {
+    let got = t.tokenize_teacher(text, max_length)
+    assert got.len() == want.len()
+    for i in 0..want.len() { assert got[i] == want[i] }
+}
+
+/// Reads a tokenizer from the local Hugging Face cache at a pinned commit, if cached.
+fn cached_teacher_json(repo: str, commit: str) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let hub: str = ""
+    if std.sys.Env.var("HF_HOME") is .Some(hf) && hf.starts_with("/") {
+        hub = std.path.join(hf, "hub")
+    } else if std.sys.Env.var("HOME") is .Some(home) && home.len() > 0 {
+        hub = std.path.join(home, ".cache/huggingface/hub")
+    } else {
+        return .None
+    }
+    let folder = "models--${repo.replace("/", "--")}/snapshots/${commit}/tokenizer.json"
+    let path = std.path.join(hub, folder)
+    if !std.sys.Fs.exists(path)? { return .None }
+    .Some(std.sys.Fs.read(path)?)
+}
+
+// Expected ids below are from Python `tokenizers` 0.22.2 with `add_special_tokens=False`,
+// padding and truncation disabled, sliced to `max_length`.
+
+test "teacher WordPiece preserves unknowns and literal special tokens" {
+    let t = Tokenizer.from_json(teacher_wp_json())?
+    check_teacher(t, "HELLO worlds!", 100, [5, 6, 7, 10])
+    check_teacher(t, "zzqq hello", 100, [0, 5])
+    check_teacher(t, "", 100, [])
+    check_teacher(t, "   \t\n", 100, [])
+    check_teacher(t, "[UNK] [PAD] [CLS] [SEP] [MASK] zzqq", 100, [0, 3, 1, 2, 4, 0])
+    check_teacher(t, "[UNKNOWN]", 100, [0, 13, 14, 0])
+
+    check_teacher(t, "zzqq hello world", 3, [0, 5, 6])
+    check_teacher(t, "[UNK]zzqq", 1, [0])
+    check_teacher(t, "hello world", 2, [5, 6])
+    check_teacher(t, "hello world", 0, [])
+    check_teacher(t, "hello world", 100, [5, 6])
+
+    // Static-model `tokenize` still drops unknown ids and drops them after truncation.
+    assert t.tokenize("zzqq hello", .None) == [5]
+    assert t.tokenize("[UNK] [PAD] [CLS] [SEP] [MASK] zzqq", .None) == [3, 1, 2, 4]
+    // Character pre-truncation cut "worl" off at 15 chars, losing the last token.
+    assert t.tokenize("zzqq hello world", .Some(3)) == [5]
+    assert t.tokenize("hello world", .None) == [5, 6]
+
+    // Caller-side BERT wrapping: `[CLS]` (1) and `[SEP]` (2) around a budgeted content sequence.
+    let content = t.tokenize_teacher("zzqq hello world", 5 - 2)
+    let wrapped: Vec<u32> = [1, content[0], content[1], content[2], 2]
+    assert wrapped == [1, 0, 5, 6, 2]
+}
+
+test "teacher Unigram reuses Viterbi and Metaspace and keeps unk ids" {
+    let t = Tokenizer.from_json(teacher_uni_json())?
+    check_teacher(t, "ab", 100, [5, 3])
+    check_teacher(t, "ab xy", 100, [5, 3, 9])
+    check_teacher(t, "qqa", 100, [1, 0, 2])
+    check_teacher(t, "🙂🙂", 100, [1, 0])
+    check_teacher(t, "", 100, [])
+    check_teacher(t, "   ", 100, [1, 1, 1])
+    check_teacher(t, "<pad> <s>", 100, [1, 7, 1, 8])
+
+    check_teacher(t, "ab xy", 2, [5, 3])
+    check_teacher(t, "qqa", 2, [1, 0])
+    check_teacher(t, "ab", 0, [])
+
+    assert t.tokenize("qqa", .None) == [1, 2]
+    assert t.tokenize("🙂🙂", .None) == [1]
+}
+
+test "teacher matches cached pinned XLM-R tokenizer fixtures" {
+    let fixtures: [(str, str)] = [
+        ("optimum-intel-internal-testing/tiny-random-xlm-roberta", "6f420d7386861f787448a3ecc1e3ecb8c64ddc90"),
+        ("optimum-intel-internal-testing/tiny-xlm-roberta", "771f2933e68e28539c4c855bc679336459f8bb3d"),
+    ]
+    provide { std.sys.Host } {
+        for pair in fixtures {
+            let repo = pair.0
+            let commit = pair.1
+            let .Some(bytes) = cached_teacher_json(repo, commit)? else { continue }
+            let t = Tokenizer.from_json(bytes)?
+
+            check_teacher(t, "hello world", 100, [764, 1181, 31, 148, 748, 141, 71])
+            check_teacher(t, "hello world", 5, [764, 1181, 31, 148, 748])
+            check_teacher(t, "hello world", 1, [764])
+            check_teacher(t, "hello world", 0, [])
+            check_teacher(t, "Hello, World!", 100, [1529, 1181, 31, 4, 601, 748, 141, 71, 38])
+            check_teacher(t, "", 100, [])
+            check_teacher(t, "   ", 100, [6])
+            // `🎉🎉` becomes `<unk>` (3) and `unknown` starts with an unknown run; both stay.
+            check_teacher(t, "🎉🎉 zzzqxx unknown", 100, [6, 3, 97, 169, 169, 864, 425, 425, 51, 92, 157, 434, 19])
+            check_teacher(t, "🎉🎉 zzzqxx unknown", 2, [6, 3])
+            check_teacher(t, "<s> </s> <pad> <unk>", 100, [6, 0, 6, 2, 6, 1, 6, 3])
+            check_teacher(t, "<s> </s> <pad> <unk>", 5, [6, 0, 6, 2, 6])
+
+            // Existing static `tokenize` output is unchanged on the same inputs.
+            assert t.tokenize("hello world", .None) == [764, 1181, 31, 148, 748, 141, 71]
+            assert t.tokenize("<s> </s> <pad> <unk>", .None) == [6, 0, 6, 2, 6, 1, 6]
+            assert t.tokenize("🎉🎉 zzzqxx unknown", .None) == [6, 97, 169, 169, 864, 425, 425, 51, 92, 157, 434, 19]
+
+            // Caller-side XLM-R wrapping: `<s>` (0) and `</s>` (2) around a budgeted content sequence.
+            let content = t.tokenize_teacher("hello world", 16 - 2)
+            let wrapped: Vec<u32> = [0, content[0], content[1], content[2], content[3], content[4], content[5], content[6], 2]
+            assert wrapped == [0, 764, 1181, 31, 148, 748, 141, 71, 2]
+        }
+    }
+}

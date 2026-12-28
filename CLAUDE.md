@@ -42,6 +42,8 @@ There are two ways to load a model: the CLI uses `MappedEncoder`, which borrows 
 - `word_piece.blood` has a fast path that normalizes, splits and looks up ASCII words in one pass, plus a slow path (`word_piece_span`) for everything else. `tokenize_word_piece_stack` is a third variant for short texts. All of them must give the same ids.
 - `unigram.blood` and `bpe.blood` share the normalizer and pre-tokenizer steps in `pipeline.blood`.
 
+`Tokenizer.tokenize` keeps static-model behavior (character pre-truncation and dropping `unk_id`). `Tokenizer.tokenize_teacher(text, max_length)` returns content ids for teacher encoders (BERT, XLM-R): it keeps `unk_id`, does no character pre-truncation, adds no special tokens, and leaves special-token wrapping to the caller. `tools/check_teacher_tokenizer.py` checks it against Python `tokenizers==0.22.2` on pinned cached fixtures.
+
 `vocab_cache.blood` saves the parsed Unigram vocab of any `tokenizer.json` of 4 MiB or more. Bump the version at the end of `VOCAB_CACHE_MAGIC` when its layout, or the parsing that produces it, changes; otherwise old caches are used.
 
 ## Benchmarks
