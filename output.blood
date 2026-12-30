@@ -57,9 +57,18 @@ priv fn push_sparse_row(mut out: std.bytes.Bytes, row: SparseRow) {
     out.push_byte('}')
 }
 
+/// Output formatting options for `batch_chunks`.
+@derive(Copy)
+pub struct BatchFormat {
+    pub single: bool = false,
+    pub json: bool = false,
+}
+
 /// The output chunks for the `BATCH` texts from `at`; all chunks in order make the whole
 /// output, which is JSON or, for dense vectors, what Rust's `{:#?}` prints.
-pub fn batch_chunks(m: MappedEncoder, weights: [u8], texts: [view str], at: u64, single: bool, json: bool) -> Vec<std.bytes.Bytes> needs { std.tasks.Tasks } {
+pub fn batch_chunks(m: MappedEncoder, weights: [u8], texts: [view str], at: u64, format: BatchFormat) -> Vec<std.bytes.Bytes> needs { std.tasks.Tasks } {
+    let single = format.single
+    let json = format.json
     if texts.is_empty() {
         let out = std.bytes.Bytes.new()
         if !single { out.push_str("[]") }
@@ -135,7 +144,7 @@ pub fn write_json(path: str, m: MappedEncoder, weights: [u8], texts: [view str],
         let joined = std.bytes.Bytes.with_capacity(2 * WRITE_BYTES)
         let at: u64 = 0
         while at == 0 || at < texts.len() {
-            for chunk in batch_chunks(m, weights, texts, at, single, true) {
+            for chunk in batch_chunks(m, weights, texts, at, BatchFormat { single, json: true }) {
                 joined.push_bytes(chunk.view_of())
                 if joined.len() >= WRITE_BYTES {
                     std.sys.AtomicFile.write_all(file, joined)?

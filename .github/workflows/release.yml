@@ -1,0 +1,95 @@
+name: release
+
+# Linux archives build on GitHub-hosted runners. Build the macOS arm64 archive
+# on Apple Silicon with tools/release.sh, then upload it with the release's
+# SHA256SUMS.txt.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to build and upload to its GitHub release
+        required: true
+        default: v0.2.0
+
+permissions:
+  contents: write
+
+env:
+  BLOOD_VERSION: "0.0.27"
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux-x86_64
+            blood_sha256: cf8ed8424b7a6bf28425c3464ba9f4d4c005bd0a3c424a14df612ece0e28878a
+          - os: ubuntu-24.04-arm
+            platform: linux-arm64
+            blood_sha256: ad4bcbe4fe12e65ca046b0d20f3ee0da6071c7149c9a466cf1626da9133971a8
+    runs-on: ${{ matrix.os }}
+    env:
+      TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+
+      - name: Install clang
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y clang
+
+      - name: Install Blood
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="blood-${BLOOD_VERSION}-${{ matrix.platform }}.tar.gz"
+          mkdir -p "$RUNNER_TEMP/blood"
+          curl -fsSL --proto '=https' --tlsv1.2 \
+            "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/$archive" \
+            -o "$RUNNER_TEMP/$archive"
+          printf '%s  %s\n' "${{ matrix.blood_sha256 }}" "$RUNNER_TEMP/$archive" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/blood"
+          "$RUNNER_TEMP/blood/blood" --version
+          printf '%s\n' "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+
+      - name: Build release archive
+        run: sh tools/release.sh "${TAG#v}" "${{ matrix.platform }}" "$RUNNER_TEMP/dist"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: m2v-bd-${{ matrix.platform }}
+          path: |
+            ${{ runner.temp }}/dist/*.tar.gz
+            ${{ runner.temp }}/dist/*.sha256
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          pattern: m2v-bd-*
+          path: dist
+          merge-multiple: true
+      - name: Publish release assets
+        run: |
+          set -euo pipefail
+          cd dist
+          cat ./*.sha256 > SHA256SUMS.txt
+          [ "$(wc -l < SHA256SUMS.txt)" -eq 2 ]
+          sha256sum -c SHA256SUMS.txt
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --verify-tag --title "m2v-bd $TAG" --generate-notes
+          fi
+          gh release upload "$TAG" ./*.tar.gz ./SHA256SUMS.txt --clobber

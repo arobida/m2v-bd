@@ -16,10 +16,11 @@ priv fn all_batches(m: Encoder, texts: [str], single: bool, json: bool) -> str n
     let out: str = ""
     let at: u64 = 0
     while at == 0 || at < views.len() {
+        let fmt = BatchFormat { single, json }
         let chunks = match m {
-            .Dense(d) => batch_chunks(.Dense(d.core.clone()), d.file, views, at, single, json),
-            .Query(s) => batch_chunks(.Query(s.clone()), [], views, at, single, json),
-            .Document(s) => batch_chunks(.Document(s.clone()), [], views, at, single, json),
+            .Dense(d) => batch_chunks(.Dense(d.core.clone()), d.file, views, at, fmt),
+            .Query(s) => batch_chunks(.Query(s.clone()), [], views, at, fmt),
+            .Document(s) => batch_chunks(.Document(s.clone()), [], views, at, fmt),
         }
         for chunk in chunks {
             out.push(chunk.to_str()?)
@@ -62,7 +63,7 @@ test "lines_views and batch_chunks handle CRLF, empty lines, and >23B lines" {
         let out = ""
         let at: u64 = 0
         while at == 0 || at < views.len() {
-            for chunk in batch_chunks(.Dense(dense.core.clone()), dense.file, views, at, false, true) {
+            for chunk in batch_chunks(.Dense(dense.core.clone()), dense.file, views, at, BatchFormat { single: false, json: true }) {
                 out.push(chunk.to_str()?)
             }
             at += BATCH
