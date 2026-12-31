@@ -35,7 +35,7 @@ m2v_bd can also be a dependency of another Blood program, which calls `resolve_m
 Package {
     name: "demo"
     entry: "demo.main"
-    deps: [Dep { name: "m2v_bd", source: .Git { url: "https://github.com/arobida/m2v-bd.git", tag: "v0.2.0" }, caps: [.Fs, .Env, .Process, .Scheduler] }]
+    deps: [Dep { name: "m2v_bd", source: .Git { url: "https://github.com/arobida/m2v-bd.git", tag: "v0.2.1" }, caps: [.Fs, .Env, .Process, .Scheduler] }]
 }
 ```
 

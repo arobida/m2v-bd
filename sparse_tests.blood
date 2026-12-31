@@ -95,3 +95,15 @@ test "refuses bad sparse models" {
     sp_bad(good, r#"{"k1":1e39}"#, "finite")
     sp_bad(good, r#"{"k1":1,"norm_coefficient":null}"#, "no norm_coefficient")
 }
+
+// Pool/length-norm weighting hot path from `sparse.blood` (std.f32.pow).
+pub fn bench_sparse_pow_weights(mut b: std.perf.Bencher) -> u64 {
+    let data: Vec<f32> = [((i % 97) + 1).to_f32() * 0.37 for i in 0..4096]
+    let acc: u64 = 0u64
+    while b.step() {
+        let w: Vec<f32> = [if x > 0.0 { std.f32.pow(x, 0.7f32) } else { 0.0 } for x in data]
+        let norm = std.f32.pow(std.f32.max(w.len().to_f32(), 1.0), -0.5f32)
+        acc = acc.wrapping_add((w[17] * norm * 1000.0).to_u64())
+    }
+    acc
+}
