@@ -1,5 +1,5 @@
 Package {
     name: "m2v_bd"
-    version: "0.2.2"
+    version: "0.2.3"
     deps: [Dep { name: "regex", source: .Blood }]
 }
